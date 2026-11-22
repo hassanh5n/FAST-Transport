@@ -32,6 +32,10 @@ export const importBuses = uploadCsv("/api/buses/import/");
 export const importDrivers = uploadCsv("/api/drivers/import/");
 
 export const getContractors = () => api.get("/api/contractors/");
+export const createContractor = (data) => api.post("/api/contractors/", data);
+export const updateContractor = (id, data) => api.patch(`/api/contractors/${id}/`, data);
+export const deleteContractor = (id) => api.delete(`/api/contractors/${id}/`);
+export const getContractorDeleteImpact = (id) => api.get(`/api/contractors/${id}/delete-impact/`);
 export const getRoutes = () => api.get("/api/routes/");
 export const getRoutesMap = (config) => api.get("/api/routes/map/", config);
 // Saved copy first, then fresh data (see api.getSWR).

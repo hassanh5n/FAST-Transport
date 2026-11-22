@@ -62,6 +62,7 @@ class RoutePlanViewSet(
             raise ValidationError({"file": ["The file must be smaller than 10 MB."]})
         try:
             snapshot, meta = route_plans.parse_plan_file(upload.name, upload.read())
+            route_plans.attach_contractor_ids(snapshot)
         except route_plans.PlanError as exc:
             raise ValidationError({"file": exc.errors})
         name = str(request.data.get("name") or "").strip() or meta["name"] or upload.name.rsplit(".", 1)[0]

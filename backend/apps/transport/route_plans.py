@@ -109,6 +109,7 @@ def snapshot_live():
                 "description": route.description,
                 "status": route.status,
                 "contractor": route.contractor.name if route.contractor_id else None,
+                "contractor_id": route.contractor_id,
                 "geometry": route.geometry,
                 "stops": stops_by_route.get(route.id, []),
             }
@@ -121,7 +122,21 @@ def plan_snapshot(plan):
     """A plan's routes. The active plan is read from the live tables, not from `data`."""
     if plan.is_active:
         return snapshot_live()
-    return {"version": 1, "routes": (plan.data or {}).get("routes", [])}
+    return {"version": 1, "routes": _current_contractors((plan.data or {}).get("routes", []))}
+
+
+def _current_contractors(routes):
+    """Saved routes point at their contractor by id. Show each one's name as it is now,
+    so a renamed contractor reads correctly and a deleted one reads as none."""
+    names = dict(Contractor.objects.values_list("id", "name"))
+    out = []
+    for route in routes:
+        if "contractor_id" not in route:  # saved before ids were stored; resolve() falls back to the name
+            out.append(route)
+            continue
+        cid = route["contractor_id"] if route["contractor_id"] in names else None
+        out.append({**route, "contractor_id": cid, "contractor": names.get(cid)})
+    return out
 
 
 def counts(snapshot):
@@ -148,9 +163,11 @@ def free_name(base):
 # ── Files ────────────────────────────────────────────────────────────────────
 
 def export_json(plan):
-    snapshot = plan_snapshot(plan)
+    # Files name the contractor and leave its id out: ids differ between databases
+    # (local vs deployed), so an id in a file could point at the wrong company.
+    routes = [{k: v for k, v in route.items() if k != "contractor_id"} for route in plan_snapshot(plan)["routes"]]
     return json.dumps(
-        {"version": 1, "plan": {"name": plan.name, "description": plan.description}, "routes": snapshot["routes"]},
+        {"version": 1, "plan": {"name": plan.name, "description": plan.description}, "routes": routes},
         indent=2,
     )
 
@@ -471,8 +488,40 @@ class _StopMatcher:
         return entry
 
 
+def attach_contractor_ids(snapshot):
+    """Turn a parsed plan's contractor names into ids, while the names are current,
+    so the saved plan keeps pointing at the same company after a rename.
+    Kept out of parse_plan_file, which only reads the file and never the database."""
+    contractors, errors = _contractor_lookup(), []
+    names = dict(Contractor.objects.values_list("id", "name"))
+    for route in snapshot.get("routes", []):
+        route["contractor_id"] = _contractor_id(route, contractors, errors)
+        route["contractor"] = names.get(route["contractor_id"])
+    if errors:
+        raise PlanError(errors[:MAX_ERRORS])
+    return snapshot
+
+
+def _contractor_lookup():
+    """{normalised name: id} plus {id: id} for every contractor, for _contractor_id."""
+    lookup = {}
+    for pk, name in Contractor.objects.values_list("id", "name"):
+        lookup[_norm_name(name)] = pk
+        lookup[pk] = pk  # ints never clash with the name keys
+    return lookup
+
+
 def _contractor_id(spec, contractors, errors):
-    """The plan's contractor, else the first word of the route name ("Jadoon R-17"), else none."""
+    """The plan's contractor id; else its contractor name; else the first word of the
+    route name ("Jadoon R-17"); else none.
+
+    A saved plan carries the id, so renaming a contractor does not break it. A
+    contractor_id of None means the plan chose no contractor (or it was deleted).
+    Plans saved before ids existed have no contractor_id key and match by name.
+    """
+    if "contractor_id" in spec:
+        cid = spec["contractor_id"]
+        return cid if cid in contractors else None
     named = spec.get("contractor")
     if named:
         if _norm_name(named) not in contractors:
@@ -484,7 +533,7 @@ def _contractor_id(spec, contractors, errors):
 def resolve(snapshot):
     """Work out what applying `snapshot` would do. Reads only; apply/preview both build on it."""
     matcher = _StopMatcher()
-    contractors = {_norm_name(name): pk for pk, name in Contractor.objects.values_list("id", "name")}
+    contractors = _contractor_lookup()
     live_by_name = {}
     for route in Route.objects.order_by("id"):
         live_by_name.setdefault(_norm_name(route.name), []).append(route)

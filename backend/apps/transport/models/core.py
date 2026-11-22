@@ -89,6 +89,8 @@ class Semester(models.Model):
 class Contractor(models.Model):
     """A transport company (e.g. Jadoon, Nadeem) that runs its own routes, buses and drivers."""
     name = models.CharField(max_length=50, unique=True)
+    # Office or owner contact number. Blank for contractors added before it existed.
+    phone = models.CharField(max_length=20, blank=True, default="")
 
     class Meta:
         ordering = ["name"]

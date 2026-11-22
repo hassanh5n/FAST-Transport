@@ -42,7 +42,7 @@ MODEL_MODULE = {
     "semesterregistration": "students",
     "semester": "semesters",
     "route": "routes", "stop": "routes", "routestop": "routes", "routeplan": "routes",
-    "bus": "fleet", "driver": "fleet", "routeassignment": "fleet", "maintenanceschedule": "fleet",
+    "contractor": "fleet", "bus": "fleet", "driver": "fleet", "routeassignment": "fleet", "maintenanceschedule": "fleet",
     "transportregistration": "seats", "seatallocation": "seats", "waitlist": "seats",
     "feeverification": "fees", "challan": "fees",
     "complaint": "complaints",

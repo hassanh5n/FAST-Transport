@@ -1,3 +1,4 @@
+import re
 from rest_framework import serializers
 from django.contrib.auth.models import User, Group
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -41,9 +42,45 @@ class CrimeRiskZoneSerializer(serializers.ModelSerializer):
 
 
 class ContractorSerializer(serializers.ModelSerializer):
+    # Counts come from ContractorViewSet's annotations. A row that was just created
+    # or saved has not been read back through them, so it reports 0 until the next list.
+    bus_count = serializers.SerializerMethodField()
+    active_bus_count = serializers.SerializerMethodField()
+    driver_count = serializers.SerializerMethodField()
+    route_count = serializers.SerializerMethodField()
+
     class Meta:
         model = Contractor
-        fields = ["id", "name"]
+        fields = ["id", "name", "phone", "bus_count", "active_bus_count", "driver_count", "route_count"]
+
+    def get_bus_count(self, obj):
+        return getattr(obj, "bus_count", 0)
+
+    def get_active_bus_count(self, obj):
+        return getattr(obj, "active_bus_count", 0)
+
+    def get_driver_count(self, obj):
+        return getattr(obj, "driver_count", 0)
+
+    def get_route_count(self, obj):
+        return getattr(obj, "route_count", 0)
+
+    def validate_name(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Name is required.")
+        clash = Contractor.objects.filter(name__iexact=value)
+        if self.instance:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError("A contractor with this name already exists.")
+        return value
+
+    def validate_phone(self, value):
+        value = (value or "").strip()
+        if value and not re.fullmatch(r"\+?[0-9][0-9 \-]{6,18}", value):
+            raise serializers.ValidationError("Enter a valid phone number, e.g. 0300-1234567 or +92 300 1234567.")
+        return value
 
 
 class RouteSerializer(serializers.ModelSerializer):

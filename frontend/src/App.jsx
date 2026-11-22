@@ -11,6 +11,7 @@ const AdminDashboard = lazy(() => import("./pages/admin/dashboard"));
 const StudentsPage = lazy(() => import("./pages/admin/students"));
 const BusesPage = lazy(() => import("./pages/admin/buses"));
 const DriversPage = lazy(() => import("./pages/admin/drivers"));
+const ContractorsPage = lazy(() => import("./pages/admin/contractors"));
 const RoutesPage = lazy(() => import("./pages/admin/routes"));
 const RoutePlansPage = lazy(() => import("./pages/admin/RoutePlans"));
 const AssignmentsPage = lazy(() => import("./pages/admin/assignments"));
@@ -161,6 +162,7 @@ function App() {
         <Route path="/admin/students" element={<StaffRoute module="students"><StudentsPage /></StaffRoute>} />
         <Route path="/admin/buses" element={<StaffRoute module="fleet"><BusesPage /></StaffRoute>} />
         <Route path="/admin/drivers" element={<StaffRoute module="fleet"><DriversPage /></StaffRoute>} />
+        <Route path="/admin/contractors" element={<StaffRoute module="fleet"><ContractorsPage /></StaffRoute>} />
         <Route path="/admin/routes" element={<StaffRoute module="routes"><RoutesPage /></StaffRoute>} />
         <Route path="/admin/route-plans" element={<StaffRoute module="routes"><RoutePlansPage /></StaffRoute>} />
         <Route path="/admin/routes/:id" element={<StaffRoute module="routes"><AdminRouteDetail /></StaffRoute>} />

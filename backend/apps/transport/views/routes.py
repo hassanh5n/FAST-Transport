@@ -6,7 +6,8 @@ from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.contrib.auth.models import User
-from django.db.models import Count, Exists, OuterRef, Q, Prefetch
+from django.db.models import Count, Exists, OuterRef, Q, Prefetch, Subquery
+from django.db.models.functions import Coalesce
 from django.db import connection, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -124,6 +125,54 @@ class ContractorViewSet(viewsets.ModelViewSet):
     serializer_class = ContractorSerializer
     permission_classes = [IsAdminOrReadOnly]
     pagination_class = None
+
+    def get_queryset(self):
+        # Subqueries, not joined Counts: three joins would multiply each other's rows.
+        def count(model, **extra):
+            rows = model.objects.filter(contractor=OuterRef("pk"), **extra).order_by().values("contractor")
+            return Coalesce(Subquery(rows.annotate(n=Count("id")).values("n")), 0)
+
+        return Contractor.objects.annotate(
+            bus_count=count(Bus),
+            active_bus_count=count(Bus, is_active=True),
+            driver_count=count(Driver),
+            route_count=count(Route),
+        )
+
+    @staticmethod
+    def _impact(contractor):
+        buses = Bus.objects.filter(contractor=contractor)
+        assignments = RouteAssignment.objects.filter(bus__in=buses)
+        return {
+            "buses": list(buses.order_by("bus_number").values_list("bus_number", flat=True)),
+            "assignments": assignments.count(),
+            "seat_allocations": SeatAllocation.objects.filter(route_assignment__in=assignments).count(),
+            "drivers": Driver.objects.filter(contractor=contractor).count(),
+            "routes": Route.objects.filter(contractor=contractor).count(),
+        }
+
+    @action(detail=True, methods=["get"], url_path="delete-impact")
+    def delete_impact(self, request, pk=None):
+        """What deleting this contractor would remove, for the confirm dialog."""
+        return Response(self._impact(self.get_object()))
+
+    def destroy(self, request, *args, **kwargs):
+        """Delete the contractor and every bus it owns.
+
+        A bus's route assignments and seat allocations go with it (the same cascade
+        as deleting one bus on the Buses page). Drivers and routes are kept and only
+        lose their contractor, since they hold data that is not the contractor's.
+        """
+        contractor = self.get_object()
+        with transaction.atomic():
+            summary = self._impact(contractor)
+            Driver.objects.filter(contractor=contractor).update(contractor=None)
+            Route.objects.filter(contractor=contractor).update(contractor=None)
+            # Per-row delete so audit logging and the seat-release signal still run.
+            for bus in Bus.objects.filter(contractor=contractor):
+                bus.delete()
+            contractor.delete()
+        return Response({"deleted": contractor.name, **summary}, status=status.HTTP_200_OK)
 
 
 # Hashes every column the network map draws, in the database, so a map load costs one

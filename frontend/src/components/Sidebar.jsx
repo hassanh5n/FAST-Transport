@@ -16,6 +16,7 @@ const ICON_PATHS = {
   passengers: <><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></>,
   driver: <><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/><path d="M12 14v7"/><path d="M10.1 11.4 3.4 9.6"/><path d="M13.9 11.4l6.7-1.8"/></>,
   // Fleet
+  contractor: <><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></>,
   bus: <><rect x="4" y="3" width="16" height="14" rx="2"/><path d="M4 11h16"/><path d="M8 14.5h.01"/><path d="M16 14.5h.01"/><path d="M7 17v3"/><path d="M17 17v3"/><path d="M2 8v3"/><path d="M22 8v3"/></>,
   route: <><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></>,
   routePlans: <><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></>,
@@ -59,6 +60,7 @@ const adminGroups = [
   {
     label: "Fleet",
     links: [
+      { to: "/admin/contractors",             label: "Contractors",         icon: "contractor", module: "fleet" },
       { to: "/admin/buses",                   label: "Buses",               icon: "bus",        module: "fleet" },
       { to: "/admin/drivers",                 label: "Drivers",             icon: "driver",     module: "fleet" },
       { to: "/admin/routes",                  label: "Routes",              icon: "route",      module: "routes" },

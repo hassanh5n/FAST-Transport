@@ -1,9 +1,10 @@
 """Tests for contractors: assignment guard and route plans carrying the contractor."""
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APITestCase
 
 from . import route_plans
-from .models import AdminProfile, Bus, Contractor, Driver, Route, RoutePlan, Semester
+from .models import AdminProfile, Bus, Contractor, Driver, Route, RouteAssignment, RoutePlan, Semester
 
 
 class ContractorTests(APITestCase):
@@ -60,3 +61,55 @@ class ContractorTests(APITestCase):
         ]})
         with self.assertRaises(route_plans.PlanError):
             route_plans.activate(plan)
+
+    def test_create_edit_with_phone_and_counts(self):
+        created = self.client.post("/api/contractors/", {"name": " Hamza ", "phone": "0300-1234567"})
+        self.assertEqual(created.status_code, 201, created.json())
+        self.assertEqual(created.json()["name"], "Hamza")
+        hamza = Contractor.objects.get(name="Hamza")
+        Bus.objects.create(bus_number="H-1", capacity=40, contractor=hamza)
+        Bus.objects.create(bus_number="H-2", capacity=40, contractor=hamza, is_active=False)
+        Driver.objects.create(name="Ali", contractor=hamza)
+
+        row = {r["name"]: r for r in self.client.get("/api/contractors/").json()}["Hamza"]
+        self.assertEqual((row["bus_count"], row["active_bus_count"], row["driver_count"]), (2, 1, 1))
+        self.assertEqual(row["phone"], "0300-1234567")
+
+        edited = self.client.patch(f"/api/contractors/{hamza.id}/", {"phone": "+92 321 7654321"})
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/contractors/{hamza.id}/", {"phone": "call me"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/contractors/", {"name": "jadoon"}).status_code, 400)
+
+    def test_delete_removes_buses_and_keeps_drivers_and_routes(self):
+        route = Route.objects.create(name="Jadoon R-1", contractor=self.jadoon)
+        bus = Bus.objects.create(bus_number="J-9", capacity=40, contractor=self.jadoon)
+        driver = Driver.objects.create(name="Ali", contractor=self.jadoon)
+        RouteAssignment.objects.create(route=route, bus=bus, driver=driver, semester=self.semester)
+
+        impact = self.client.get(f"/api/contractors/{self.jadoon.id}/delete-impact/").json()
+        self.assertEqual((impact["buses"], impact["assignments"], impact["drivers"]), (["J-9"], 1, 1))
+
+        response = self.client.delete(f"/api/contractors/{self.jadoon.id}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Contractor.objects.filter(pk=self.jadoon.id).exists())
+        self.assertFalse(Bus.objects.filter(pk=bus.id).exists())
+        self.assertFalse(RouteAssignment.objects.exists())
+        driver.refresh_from_db(); route.refresh_from_db()
+        self.assertIsNone(driver.contractor)
+        self.assertIsNone(route.contractor)
+
+    def test_renamed_contractor_keeps_its_plans(self):
+        upload = self.client.post("/api/route-plans/import/", {"file": SimpleUploadedFile(
+            "p.csv", b"route_name,contractor,name,latitude,longitude\nExpress 1,Nadeem,Stop A,24.9,67.1\n")},
+            format="multipart")
+        self.assertEqual(upload.status_code, 201, upload.content)
+        plan = RoutePlan.objects.get(pk=upload.data["id"])
+        self.assertEqual(plan.data["routes"][0]["contractor_id"], self.nadeem.id)
+
+        self.client.patch(f"/api/contractors/{self.nadeem.id}/", {"name": "Nadeem Transport"})
+        detail = self.client.get(f"/api/route-plans/{plan.id}/").data
+        self.assertEqual(detail["routes"][0]["contractor"], "Nadeem Transport")  # shows the new name
+        self.assertNotIn("contractor_id", self.client.get(f"/api/route-plans/{plan.id}/export/?file=json").content.decode())
+
+        route_plans.activate(plan)  # used to fail with 'unknown contractor "Nadeem"'
+        self.assertEqual(Route.objects.get(name="Express 1").contractor, self.nadeem)
