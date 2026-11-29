@@ -109,6 +109,7 @@ from ..seatallocation import (
     SEAT_OFFER_HOURS,
 )
 from ..crime_risk import _setting_bbox
+from .. import audit, semester_admin
 from ..rbac import get_effective_permissions, is_super_admin, staff_with_module
 from ..transport_status import classify, filter_by_transport_status, registration_status_subquery
 
@@ -139,6 +140,96 @@ class SemesterViewSet(viewsets.ModelViewSet):
     queryset = Semester.objects.order_by("id")
     serializer_class = SemesterSerializer
     permission_classes = [IsStudentCreateOnly] # Students create, Admin full acccess
+
+    def _source(self, request, target):
+        raw = request.query_params.get("source") or request.data.get("source")
+        if raw:
+            source = Semester.objects.filter(pk=raw).first()
+            if source is None:
+                raise ValidationError({"source": "Semester not found."})
+            return source
+        return semester_admin.previous_semester(target)
+
+    @action(detail=True, methods=["get"], url_path="setup", permission_classes=[IsAdmin])
+    def setup(self, request, pk=None):
+        """What the new-semester setup step needs: what to copy from, and what is missing."""
+        semester = self.get_object()
+        source = semester_admin.previous_semester(semester)
+        other = semester_admin.other_running_semester(semester)
+        return Response({
+            "semester": {"id": semester.id, "name": str(semester), "is_active": semester.is_active,
+                         "registration_open": semester.registration_open},
+            "previous": {"id": source.id, "name": str(source)} if source else None,
+            "other_running": {"id": other.id, "name": str(other), "end_date": other.end_date} if other else None,
+            "assignments": RouteAssignment.objects.filter(semester=semester, is_active=True).count(),
+            "routes_without_bus": [{"id": r.id, "name": r.name} for r in semester_admin.routes_without_bus(semester)],
+        })
+
+    @action(detail=True, methods=["get"], url_path="copy-plan", permission_classes=[IsAdmin])
+    def copy_plan(self, request, pk=None):
+        target = self.get_object()
+        source = self._source(request, target)
+        if source is None:
+            return Response({"detail": "There is no earlier semester with buses to copy."}, status=400)
+        return Response(semester_admin.copy_plan(source, target))
+
+    @action(detail=True, methods=["post"], url_path="copy-assignments", permission_classes=[IsAdmin])
+    def copy_assignments(self, request, pk=None):
+        """Body: {source: id, source_ids: [assignment ids]}; source_ids omitted copies every valid row."""
+        target = self.get_object()
+        source = self._source(request, target)
+        if source is None:
+            return Response({"detail": "There is no earlier semester with buses to copy."}, status=400)
+        try:
+            created = semester_admin.copy_assignments(source, target, request.data.get("source_ids"))
+        except semester_admin.SemesterAdminError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        return Response({
+            "created": len(created),
+            "routes_without_bus": [{"id": r.id, "name": r.name} for r in semester_admin.routes_without_bus(target)],
+        }, status=201)
+
+    @action(detail=True, methods=["get"], url_path="history", permission_classes=[IsAdmin])
+    def history(self, request, pk=None):
+        return Response(semester_admin.history(self.get_object()))
+
+    @action(detail=True, methods=["get"], url_path="export", permission_classes=[IsAdmin])
+    def export(self, request, pk=None):
+        semester = self.get_object()
+        content = semester_admin.export_xlsx(semester)
+        filename = "".join(ch if ch.isalnum() else "_" for ch in str(semester)).strip("_") or "semester"
+        response = HttpResponse(
+            content,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        response["Content-Disposition"] = f'attachment; filename="{filename}_transport.xlsx"'
+        return response
+
+    @action(detail=True, methods=["get"], url_path="delete-preview", permission_classes=[IsAdmin])
+    def delete_preview(self, request, pk=None):
+        return Response(semester_admin.delete_summary(self.get_object()))
+
+    def destroy(self, request, *args, **kwargs):
+        """Only ended or never-started semesters, and only with the name typed back:
+        DELETE /api/semesters/<id>/?confirm=<semester name>."""
+        semester = self.get_object()
+        confirm = request.query_params.get("confirm") or request.data.get("confirm")
+        ctx = audit.current()
+        name = str(semester)
+        try:
+            # One summary log entry instead of one per deleted row.
+            with audit.suspended():
+                summary = semester_admin.delete_semester(semester, confirm)
+        except semester_admin.SemesterAdminError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        counts = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in summary["counts"].items() if v)
+        audit.write_log(
+            action="delete", module="semesters", model_name="Semester",
+            object_id=kwargs.get("pk"), object_repr=name,
+            description=f"Deleted semester {name} and its data: {counts or 'nothing else'}.",
+            ctx=ctx,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class SemesterRegistrationViewSet(viewsets.ModelViewSet):

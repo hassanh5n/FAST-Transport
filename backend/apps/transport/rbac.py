@@ -87,6 +87,9 @@ PATH_RULES = [
     (r"^admin/live-fleet/",                          "fleet",          (),                               False),
     (r"^students(-list)?/",                         "students",       ("export", "fees", "seats", "complaints"), False),
     (r"^semester-registrations/",                   "students",       ("export", "seats"),              False),
+    # A semester's history and export list students, so they are not public to staff.
+    (r"^semesters/\d+/(history|export|delete-preview)/", "semesters", ("students", "export"),       False),
+    (r"^semesters/\d+/(setup|copy-plan|copy-assignments)/", "semesters", ("fleet",),                False),
     (r"^semesters/",                                "semesters",      (),                               True),
     (r"^routes/\d+/(overview|map-detail)/",         "routes",         ("fleet", "seats"),               False),
     (r"^(routes|stops|routestops)/",                "routes",         (),                               True),

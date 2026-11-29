@@ -72,6 +72,47 @@ class StudentProfileWithStatusSerializer(StudentProfileSerializer):
 
 
 class SemesterSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        from ..semester_admin import other_running_semester, routes_without_bus
+
+        instance = self.instance
+
+        def value(field):
+            if field in attrs:
+                return attrs[field]
+            return getattr(instance, field) if instance else Semester._meta.get_field(field).get_default()
+
+        # Much of the app reads "the" semester as the one active semester, so a
+        # second running one would split students and buses between them.
+        turning_on = value("is_active") and not (instance and instance.is_active)
+        if turning_on:
+            probe = instance or Semester()
+            other = other_running_semester(probe)
+            if other:
+                raise serializers.ValidationError({"is_active": (
+                    f"{other} is still running (ends {other.end_date}). Only one semester can be "
+                    f"active at a time; activate this one after {other} ends."
+                )})
+
+        # Opening registration with a route that has no bus leaves every student who
+        # picks that route stuck at Pending, so every route needs a bus first.
+        opening = value("registration_open") and not (instance and instance.registration_open)
+        if opening:
+            if instance is None:
+                raise serializers.ValidationError({"registration_open": (
+                    "Create the semester first, then assign buses to its routes before "
+                    "opening registration."
+                )})
+            missing = routes_without_bus(instance)
+            if missing:
+                names = ", ".join(r.name for r in missing[:10])
+                more = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
+                raise serializers.ValidationError({"registration_open": (
+                    f"Assign a bus to every route before opening registration. "
+                    f"No bus yet: {names}{more}."
+                )})
+        return attrs
+
     class Meta:
         model = Semester
         fields = '__all__'

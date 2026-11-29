@@ -1,12 +1,25 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import PageShell, { PageTitle } from "../../components/PageShell";
 import Table from "../../components/Table";
 import { ConfirmModal, FormModal, Pill, FormCard, Field } from "../../components/ui";
 import { inputStyle, selectStyle } from "../../styles/formStyles";
 import { colors, btn } from "../../theme";
-import { getSemesters, createSemester, updateSemester, deleteSemester } from "../../services/transportService";
+import { getSemesters, createSemester, updateSemester } from "../../services/transportService";
+import { SemesterSetupDialog, DeleteSemesterDialog } from "../../components/SemesterDialogs";
 
 const actionBtn = { ...btn.ghost, padding: "7px 12px", fontSize: "12px" };
+const pillBtn = { background: "none", border: "none", padding: 0, cursor: "pointer" };
+
+const apiError = (err) => {
+  const data = err.response?.data;
+  if (!data) return err.message;
+  if (typeof data.detail === "string") return data.detail;
+  return Object.values(data).flat().join(" ");
+};
+
+// Past its end date (end_date after start_date; an untouched end date never ends).
+const hasEnded = (s) => s.end_date > s.start_date && new Date(`${s.end_date}T23:59:59`) < new Date();
 
 // ── Toggle switch ─────────────────────────────────────────────────────────────
 function Toggle({ name, checked, onChange, label }) {
@@ -34,7 +47,9 @@ function Toggle({ name, checked, onChange, label }) {
 
 function SemestersPage() {
   const [semesters, setSemesters] = useState([]);
-  const [form, setForm] = useState({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false, registration_open: false });
+  const navigate = useNavigate();
+  const [form, setForm] = useState({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
+  const [setupFor, setSetupFor] = useState(null);
   const [pendingToggle, setPendingToggle] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null);
   const [editingSemester, setEditingSemester] = useState(null);
@@ -54,7 +69,7 @@ function SemestersPage() {
       await updateSemester(id, { [field]: !currentValue });
       fetchSemesters();
     } catch (err) {
-      alert(`Failed to update semester: ${JSON.stringify(err.response?.data || err.message)}`);
+      alert(`Could not update the semester: ${apiError(err)}`);
     }
   };
 
@@ -62,15 +77,6 @@ function SemestersPage() {
 
   const handleDelete = (semester) => setPendingDelete(semester);
 
-  const confirmDelete = async () => {
-    try {
-      await deleteSemester(pendingDelete.id);
-      setPendingDelete(null);
-      fetchSemesters();
-    } catch (err) {
-      alert(`Failed to delete semester: ${JSON.stringify(err.response?.data || err.message)}`);
-    }
-  };
 
   const handleEditOpen = (semester) => {
     setEditingSemester(semester);
@@ -133,11 +139,12 @@ function SemestersPage() {
       const payload = Object.fromEntries(
         Object.entries({ ...form, name: `${form.term} ${form.year}` }).filter(([, v]) => v !== "")
       );
-      await createSemester(payload);
-      setForm({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false, registration_open: false });
+      const res = await createSemester(payload);
+      setForm({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
       fetchSemesters();
+      setSetupFor(res.data); // choose: copy last semester's buses, another plan, or start empty
     } catch (err) {
-      alert(`Failed to add semester: ${JSON.stringify(err.response?.data || err.message)}`);
+      alert(`Could not add the semester: ${apiError(err)}`);
     }
   };
 
@@ -168,23 +175,19 @@ function SemestersPage() {
     {
       key: "is_active", label: "Active",
       render: (row) => (
-        <Pill
-          label={row.is_active ? "Active" : "Inactive"}
-          variant={row.is_active ? "success" : "neutral"}
-          onClick={() => handleToggle(row.id, "is_active", row.is_active)}
-          style={{ cursor: "pointer" }}
-        />
+        <button type="button" style={pillBtn} title={row.is_active ? "Deactivate" : "Activate"}
+          onClick={() => handleToggle(row.id, "is_active", row.is_active)}>
+          <Pill label={row.is_active ? "Active" : "Inactive"} variant={row.is_active ? "success" : "neutral"} />
+        </button>
       ),
     },
     {
       key: "registration_open", label: "Registration",
       render: (row) => (
-        <Pill
-          label={row.registration_open ? "Open" : "Closed"}
-          variant={row.registration_open ? "info" : "neutral"}
-          onClick={() => handleToggle(row.id, "registration_open", row.registration_open)}
-          style={{ cursor: "pointer" }}
-        />
+        <button type="button" style={pillBtn} title={row.registration_open ? "Close registration" : "Open registration"}
+          onClick={() => handleToggle(row.id, "registration_open", row.registration_open)}>
+          <Pill label={row.registration_open ? "Open" : "Closed"} variant={row.registration_open ? "info" : "neutral"} />
+        </button>
       ),
     },
     {
@@ -193,6 +196,8 @@ function SemestersPage() {
       render: (row) => (
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
           <button onClick={() => handleEditOpen(row)} style={actionBtn}>Edit</button>
+          {!hasEnded(row) && <button onClick={() => setSetupFor(row)} style={actionBtn}>Set up buses</button>}
+          <button onClick={() => navigate(`/admin/semester-history?semester=${row.id}`)} style={actionBtn}>History</button>
           <button onClick={() => handleDelete(row)} style={{ ...btn.danger, padding: "7px 12px", fontSize: "12px" }}>Delete</button>
         </div>
       ),
@@ -212,12 +217,18 @@ function SemestersPage() {
       )}
 
       {pendingDelete && (
-        <ConfirmModal
-          title="Delete Semester?"
-          message={`Deleting semester ${pendingDelete.name} will remove registrations, fee verifications, route assignments, seat allocations, and related data for that term. This cannot be undone.`}
-          confirmLabel="Yes, Delete"
-          onConfirm={confirmDelete}
-          onCancel={() => setPendingDelete(null)}
+        <DeleteSemesterDialog
+          semester={pendingDelete}
+          onClose={() => setPendingDelete(null)}
+          onDeleted={() => { setPendingDelete(null); fetchSemesters(); }}
+        />
+      )}
+
+      {setupFor && (
+        <SemesterSetupDialog
+          semester={setupFor}
+          onClose={() => { setSetupFor(null); fetchSemesters(); }}
+          onDone={fetchSemesters}
         />
       )}
 
@@ -282,7 +293,12 @@ function SemestersPage() {
 
       <PageTitle sub="Manage academic semesters and registration windows.">Semesters</PageTitle>
 
-      <FormCard title="Add New Semester" onSubmit={handleSubmit} submitLabel="Add Semester">
+      <FormCard
+        title="Add New Semester"
+        sub="Registration starts closed. After adding, you choose whether to reuse last semester's buses and drivers."
+        onSubmit={handleSubmit}
+        submitLabel="Add Semester"
+      >
         <Field label="Year" required flex="0 1 100px">
           <input name="year" type="number" placeholder="2026" value={form.year} onChange={handleChange} style={inputStyle} />
         </Field>
@@ -332,7 +348,6 @@ function SemestersPage() {
           <input name="end_date" type="date" value={form.end_date} onChange={handleChange} style={inputStyle} />
         </Field>
         <Toggle name="is_active" checked={form.is_active} onChange={handleChange} label="Active" />
-        <Toggle name="registration_open" checked={form.registration_open} onChange={handleChange} label="Reg. Open" />
       </FormCard>
 
       <Table columns={columns} rows={semesters} />

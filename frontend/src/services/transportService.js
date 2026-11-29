@@ -82,7 +82,18 @@ export const applyAutoAssign = (assignments) => api.post("/api/route-assignments
 export const getSemesters = () => api.get("/api/semesters/");
 export const createSemester = (data) => api.post("/api/semesters/", data);
 export const updateSemester = (id, data) => api.patch(`/api/semesters/${id}/`, data);
-export const deleteSemester = (id) => api.delete(`/api/semesters/${id}/`);
+// Deleting needs the semester name typed back; the server also refuses a running semester.
+export const deleteSemester = (id, confirm) => api.delete(`/api/semesters/${id}/`, { params: { confirm } });
+// New-semester setup: what can be copied from the previous semester, then the copy itself.
+export const getSemesterSetup = (id) => api.get(`/api/semesters/${id}/setup/`, { noCache: true });
+export const getSemesterCopyPlan = (id, sourceId) =>
+  api.get(`/api/semesters/${id}/copy-plan/`, { noCache: true, params: sourceId ? { source: sourceId } : undefined });
+export const copySemesterAssignments = (id, sourceId, sourceIds) =>
+  api.post(`/api/semesters/${id}/copy-assignments/`, { source: sourceId, source_ids: sourceIds });
+// Semester history: route -> bus -> students, an .xlsx export, and what a delete would remove.
+export const getSemesterHistory = (id) => api.get(`/api/semesters/${id}/history/`, { noCache: true });
+export const exportSemester = (id) => api.get(`/api/semesters/${id}/export/`, { noCache: true, responseType: "blob" });
+export const getSemesterDeletePreview = (id) => api.get(`/api/semesters/${id}/delete-preview/`, { noCache: true });
 
 export const getComplaints = () => api.get("/api/complaints/");
 export const createComplaint = (data) => api.post("/api/complaints/", data);

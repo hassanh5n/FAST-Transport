@@ -1,0 +1,270 @@
+import datetime
+from io import BytesIO
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+from openpyxl import load_workbook
+from rest_framework.test import APIClient
+
+from apps.transport.models import (
+    AdminActivityLog, Bus, Challan, Complaint, Driver, FeeVerification, Route, RouteAssignment,
+    SeatAllocation, Semester, SemesterRegistration, Stop, StudentProfile, TransportRegistration, Waitlist,
+)
+
+
+def _day(offset):
+    return timezone.localdate() + datetime.timedelta(days=offset)
+
+
+class SemesterAdminFixture(TestCase):
+    def setUp(self):
+        self.route = Route.objects.create(name="R-1")
+        self.route2 = Route.objects.create(name="R-2")
+        self.stop = Stop.objects.create(name="Stop A", latitude=24.9, longitude=67.1)
+        self.bus1 = Bus.objects.create(bus_number="BUS-1", capacity=2)
+        self.bus2 = Bus.objects.create(bus_number="BUS-2", capacity=40)
+        self.d1 = Driver.objects.create(name="Driver One")
+        self.d2 = Driver.objects.create(name="Driver Two")
+        # Fall has ended and been closed: inactive, assignments switched off.
+        self.fall = Semester.objects.create(
+            name="Fall 2026", start_date=_day(-150), end_date=_day(-1), is_active=False,
+        )
+        self.a1 = RouteAssignment.objects.create(route=self.route, bus=self.bus1, driver=self.d1, semester=self.fall, is_active=False)
+        self.a2 = RouteAssignment.objects.create(route=self.route2, bus=self.bus2, driver=self.d2, semester=self.fall, is_active=False)
+        self.spring = Semester.objects.create(
+            name="Spring 2027", start_date=_day(1), end_date=_day(120), is_active=True,
+        )
+        self.admin = User.objects.create_superuser("admin", "admin@nu.edu.pk", "x")
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def student(self, roll):
+        user = User.objects.create_user(roll, f"{roll}@nu.edu.pk", "x", first_name="S", last_name=roll)
+        return StudentProfile.objects.create(user=user, roll_number=roll)
+
+    def ride(self, profile, semester, assignment, seat, paid=True):
+        sr = SemesterRegistration.objects.create(
+            student=profile, semester=semester, route=assignment.route, stop=self.stop,
+            status="Confirmed" if paid else "Seat Held")
+        tr = TransportRegistration.objects.create(
+            student=profile, semester=semester, route=assignment.route, stop=self.stop,
+            status="Approved" if paid else "Seat Held", fee_amount=50000)
+        SeatAllocation.objects.create(registration=sr, route_assignment=assignment, seat_number=seat)
+        Challan.objects.create(registration=tr, student=profile, amount=50000, status="paid" if paid else "unpaid")
+        if paid:
+            FeeVerification.objects.create(student=profile, semester=semester, amount=50000, is_verified=True)
+        return sr, tr
+
+
+class CopySetupTests(SemesterAdminFixture):
+    def test_preview_lists_last_semesters_buses_even_though_they_were_switched_off(self):
+        body = self.client.get(f"/api/semesters/{self.spring.id}/copy-plan/").json()
+        self.assertEqual(body["source"]["id"], self.fall.id)
+        self.assertEqual([(r["route"], r["bus"], r["ok"]) for r in body["rows"]],
+                         [("R-1", "BUS-1", True), ("R-2", "BUS-2", True)])
+        self.assertEqual(RouteAssignment.objects.filter(semester=self.spring).count(), 0)  # nothing saved
+
+    def test_copy_creates_active_assignments_in_the_new_semester(self):
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.json()["created"], 2)
+        self.assertEqual(res.json()["routes_without_bus"], [])
+        copied = RouteAssignment.objects.filter(semester=self.spring, is_active=True)
+        self.assertEqual(set(copied.values_list("route_id", "bus_id", "driver_id")),
+                         {(self.route.id, self.bus1.id, self.d1.id), (self.route2.id, self.bus2.id, self.d2.id)})
+        # Fall's rows are untouched history.
+        self.assertEqual(RouteAssignment.objects.filter(semester=self.fall).count(), 2)
+
+    def test_copy_only_the_chosen_rows(self):
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/",
+                               {"source": self.fall.id, "source_ids": [self.a2.id]}, format="json")
+        self.assertEqual(res.json()["created"], 1)
+        self.assertEqual([r["name"] for r in res.json()["routes_without_bus"]], ["R-1"])
+
+    def test_inactive_bus_is_flagged_and_skipped(self):
+        self.bus1.is_active = False
+        self.bus1.save()
+        rows = {r["bus"]: r for r in self.client.get(f"/api/semesters/{self.spring.id}/copy-plan/").json()["rows"]}
+        self.assertFalse(rows["BUS-1"]["ok"])
+        self.assertEqual(rows["BUS-1"]["problem"], "Bus is inactive.")
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        self.assertEqual(res.json()["created"], 1)
+
+    def test_choosing_a_blocked_row_refuses_the_whole_copy(self):
+        self.d1.is_available = False
+        self.d1.save()
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/",
+                               {"source_ids": [self.a1.id, self.a2.id]}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("Driver is unavailable", res.json()["detail"])
+        self.assertEqual(RouteAssignment.objects.filter(semester=self.spring).count(), 0)
+
+    def test_route_dropped_from_the_plan_is_not_copied(self):
+        self.route2.status = "draft"
+        self.route2.save()
+        rows = {r["route"]: r for r in self.client.get(f"/api/semesters/{self.spring.id}/copy-plan/").json()["rows"]}
+        self.assertFalse(rows["R-2"]["ok"])
+
+    def test_copying_twice_does_not_double_book(self):
+        self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(RouteAssignment.objects.filter(semester=self.spring).count(), 2)
+
+    def test_cannot_copy_into_an_inactive_semester(self):
+        self.spring.is_active = False
+        self.spring.save()
+        res = self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("Activate", res.json()["detail"])
+
+    def test_setup_reports_previous_semester_and_uncovered_routes(self):
+        body = self.client.get(f"/api/semesters/{self.spring.id}/setup/").json()
+        self.assertEqual(body["previous"]["id"], self.fall.id)
+        self.assertEqual({r["name"] for r in body["routes_without_bus"]}, {"R-1", "R-2"})
+
+    def test_students_cannot_use_setup_endpoints(self):
+        client = APIClient()
+        client.force_authenticate(self.student("24K-0001").user)
+        self.assertEqual(client.get(f"/api/semesters/{self.spring.id}/copy-plan/").status_code, 403)
+        self.assertEqual(client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}).status_code, 403)
+        self.assertEqual(client.get(f"/api/semesters/{self.fall.id}/history/").status_code, 403)
+
+
+class SemesterRulesTests(SemesterAdminFixture):
+    def test_registration_cannot_open_while_a_route_has_no_bus(self):
+        res = self.client.patch(f"/api/semesters/{self.spring.id}/", {"registration_open": True}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("R-1", str(res.json()["registration_open"]))
+        self.client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}, format="json")
+        res = self.client.patch(f"/api/semesters/{self.spring.id}/", {"registration_open": True}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+
+    def test_new_semester_cannot_be_created_with_registration_open(self):
+        self.spring.is_active = False
+        self.spring.save()
+        res = self.client.post("/api/semesters/", {
+            "name": "Summer 2027", "year": 2027, "term": "Summer",
+            "start_date": str(_day(130)), "end_date": str(_day(200)), "registration_open": True,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+
+    def test_only_one_running_semester(self):
+        res = self.client.post("/api/semesters/", {
+            "name": "Summer 2027", "year": 2027, "term": "Summer",
+            "start_date": str(_day(130)), "end_date": str(_day(200)), "is_active": True,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("Spring 2027", str(res.json()["is_active"]))
+
+    def test_an_ended_active_semester_does_not_block_the_next(self):
+        self.spring.is_active = False
+        self.spring.save()
+        self.fall.is_active = True  # ended but not closed yet
+        self.fall.save()
+        res = self.client.patch(f"/api/semesters/{self.spring.id}/", {"is_active": True}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+
+
+class HistoryExportTests(SemesterAdminFixture):
+    def setUp(self):
+        super().setUp()
+        self.p1, self.p2, self.p3 = self.student("23K-0001"), self.student("23K-0002"), self.student("23K-0003")
+        self.ride(self.p1, self.fall, self.a1, 1)
+        self.ride(self.p2, self.fall, self.a1, 2, paid=False)
+        sr = SemesterRegistration.objects.create(student=self.p3, semester=self.fall, route=self.route, stop=self.stop, status="Waitlisted")
+        TransportRegistration.objects.create(student=self.p3, semester=self.fall, route=self.route, stop=self.stop, status="Ended")
+        Waitlist.objects.create(registration=sr, position=1, status="cancelled")
+
+    def test_history_groups_students_by_route_and_bus(self):
+        body = self.client.get(f"/api/semesters/{self.fall.id}/history/").json()
+        self.assertEqual(body["summary"]["registrations"], 3)
+        self.assertEqual(body["summary"]["seated"], 2)
+        self.assertEqual(body["summary"]["paid"], 1)
+        self.assertEqual(body["summary"]["collected"], 50000)
+        r1 = next(r for r in body["routes"] if r["route"] == "R-1")
+        bus = r1["buses"][0]
+        self.assertEqual((bus["bus"], bus["driver"]), ("BUS-1", "Driver One"))
+        self.assertEqual([(s["roll_number"], s["seat"], s["payment"]) for s in bus["students"]],
+                         [("23K-0001", 1, "Verified"), ("23K-0002", 2, "Unpaid")])
+        self.assertEqual([(s["roll_number"], s["status"], s["waitlist"]) for s in r1["unseated"]],
+                         [("23K-0003", "Ended", "cancelled #1")])
+
+    def test_history_query_count_does_not_grow_with_students(self):
+        with self.assertNumQueries(8):
+            self.client.get(f"/api/semesters/{self.fall.id}/history/")
+        for i in range(5):
+            self.ride(self.student(f"23K-1{i:03d}"), self.fall, self.a2, i + 1)
+        with self.assertNumQueries(8):
+            self.client.get(f"/api/semesters/{self.fall.id}/history/")
+
+    def test_export_is_a_workbook_with_a_sheet_per_bus(self):
+        res = self.client.get(f"/api/semesters/{self.fall.id}/export/")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("Fall_2026", res["Content-Disposition"])
+        wb = load_workbook(BytesIO(res.content))
+        self.assertEqual(wb.sheetnames, ["Summary", "All students", "BUS-1 R-1", "BUS-2 R-2"])
+        rows = list(wb["BUS-1 R-1"].iter_rows(min_row=3, values_only=True))
+        self.assertEqual([r[1] for r in rows], ["23K-0001", "23K-0002"])
+        self.assertEqual(wb["All students"].max_row, 4)  # header + 3 students
+
+
+class DeleteTests(SemesterAdminFixture):
+    def setUp(self):
+        super().setUp()
+        self.p1, self.p2 = self.student("23K-0001"), self.student("23K-0002")
+        self.ride(self.p1, self.fall, self.a1, 1)
+        self.waiting = SemesterRegistration.objects.create(student=self.p2, semester=self.fall, route=self.route, stop=self.stop, status="Waitlisted")
+        Waitlist.objects.create(registration=self.waiting, position=1, status="waiting")
+        self.complaint = Complaint.objects.create(submitted_by=self.p1.user, semester=self.fall, subject="Late bus")
+
+    def test_preview_counts_what_will_go(self):
+        body = self.client.get(f"/api/semesters/{self.fall.id}/delete-preview/").json()
+        self.assertTrue(body["deletable"])
+        self.assertEqual(body["counts"]["seat_allocations"], 1)
+        self.assertEqual(body["counts"]["semester_registrations"], 2)
+        self.assertEqual(body["counts"]["bus_assignments"], 2)
+        self.assertEqual(body["kept"]["complaints_unlinked"], 1)
+
+    def test_running_semester_cannot_be_deleted(self):
+        current = Semester.objects.create(name="Now", start_date=_day(-5), end_date=_day(50))
+        body = self.client.get(f"/api/semesters/{current.id}/delete-preview/").json()
+        self.assertFalse(body["deletable"])
+        res = self.client.delete(f"/api/semesters/{current.id}/?confirm=Now")
+        self.assertEqual(res.status_code, 400)
+        self.assertTrue(Semester.objects.filter(pk=current.pk).exists())
+
+    def test_active_future_semester_counts_as_running(self):
+        res = self.client.delete(f"/api/semesters/{self.spring.id}/?confirm=Spring 2027")
+        self.assertEqual(res.status_code, 400)
+
+    def test_unstarted_inactive_semester_can_be_deleted(self):
+        draft = Semester.objects.create(name="Typo", start_date=_day(30), end_date=_day(90))
+        self.assertEqual(self.client.delete(f"/api/semesters/{draft.id}/?confirm=Typo").status_code, 204)
+
+    def test_delete_needs_the_name_typed_back(self):
+        res = self.client.delete(f"/api/semesters/{self.fall.id}/")
+        self.assertEqual(res.status_code, 400)
+        res = self.client.delete(f"/api/semesters/{self.fall.id}/?confirm=fall 2026")
+        self.assertEqual(res.status_code, 400)
+        self.assertTrue(Semester.objects.filter(pk=self.fall.pk).exists())
+
+    def test_delete_removes_the_semester_data_but_not_the_fleet(self):
+        res = self.client.delete(f"/api/semesters/{self.fall.id}/?confirm=Fall 2026")
+        self.assertEqual(res.status_code, 204, res.content)
+        self.assertFalse(Semester.objects.filter(pk=self.fall.pk).exists())
+        for model in (SemesterRegistration, TransportRegistration, SeatAllocation, Challan, FeeVerification, Waitlist):
+            self.assertEqual(model.objects.count(), 0, model.__name__)
+        self.assertEqual(RouteAssignment.objects.filter(semester_id=self.fall.id).count(), 0)
+        # Shared records stay.
+        self.assertEqual(Bus.objects.count(), 2)
+        self.assertEqual(Driver.objects.count(), 2)
+        self.assertEqual(Route.objects.count(), 2)
+        self.assertEqual(StudentProfile.objects.count(), 2)
+        self.complaint.refresh_from_db()
+        self.assertIsNone(self.complaint.semester)
+        # One summary audit entry, not one per row.
+        logs = AdminActivityLog.objects.filter(action="delete")
+        self.assertEqual(logs.count(), 1)
+        self.assertIn("Fall 2026", logs.get().description)

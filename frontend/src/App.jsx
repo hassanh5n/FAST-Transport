@@ -20,6 +20,7 @@ const StudentTransport = lazy(() => import("./pages/student/transport"));
 const StudentComplaints = lazy(() => import("./pages/student/complaints"));
 const StopsPage = lazy(() => import("./pages/admin/stops"));
 const SemestersPage = lazy(() => import("./pages/admin/semesters"));
+const SemesterHistoryPage = lazy(() => import("./pages/admin/SemesterHistory"));
 const RouteStopsPage = lazy(() => import("./pages/admin/routestops"));
 const ViewRoutes = lazy(() => import("./pages/student/ViewRoutes"));
 const TransportRegistration = lazy(() => import("./pages/student/registeration"));
@@ -172,6 +173,7 @@ function App() {
         <Route path="/admin/complaints" element={<StaffRoute module="complaints"><AdminComplaintsPage /></StaffRoute>} />
         <Route path="/admin/stops" element={<StaffRoute module="routes"><StopsPage /></StaffRoute>} />
         <Route path="/admin/semesters" element={<StaffRoute module="semesters"><SemestersPage /></StaffRoute>} />
+        <Route path="/admin/semester-history" element={<StaffRoute module="semesters"><SemesterHistoryPage /></StaffRoute>} />
         <Route path="/admin/routestop" element={<StaffRoute module="routes"><RouteStopsPage /></StaffRoute>} />
         <Route path="/admin/feeverifications" element={<StaffRoute module="fees"><AdminFeeVerifications /></StaffRoute>} />
         <Route path="/admin/student-bus-assignments" element={<StaffRoute module="seats"><StudentBusAssignmentsPage /></StaffRoute>} />

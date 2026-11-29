@@ -1,0 +1,462 @@
+"""
+Semester-wide admin work: setting a new semester up, looking back at an old one,
+exporting it and deleting it.
+
+Routes, stops, buses, drivers and contractors are shared by every semester. The only
+per-semester piece of the fleet is the RouteAssignment (which bus and driver run which
+route), so "use last semester's setup" means copying those rows into the new semester.
+
+Rules kept here so the views and the tests agree on them:
+
+  * Only one semester may be active (running) at a time. Much of the code reads
+    "the" semester with Semester.objects.filter(is_active=True).first().
+  * Registration cannot be opened while a published route has no bus, otherwise
+    every student who picks that route is stuck at Pending.
+  * A running semester can never be deleted. Ended semesters, and future ones that
+    were never started, can.
+"""
+from io import BytesIO
+
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from .models import (
+    Challan,
+    Complaint,
+    FeeVerification,
+    Route,
+    RouteAssignment,
+    RouteChangeRequest,
+    SeatAllocation,
+    Semester,
+    SemesterRegistration,
+    TransportRegistration,
+    Waitlist,
+)
+from .seatallocation import suppress_promotion
+
+
+class SemesterAdminError(Exception):
+    pass
+
+
+# ── State ────────────────────────────────────────────────────────────────────
+
+def is_running(semester, today=None):
+    """Running = not over yet, and either switched on or already started."""
+    today = today or timezone.localdate()
+    if semester.has_ended:
+        return False
+    return semester.is_active or semester.start_date <= today
+
+
+def other_running_semester(semester):
+    """Another active semester that has not ended, or None."""
+    for other in Semester.objects.filter(is_active=True).exclude(pk=semester.pk):
+        if not other.has_ended:
+            return other
+    return None
+
+
+def routes_without_bus(semester):
+    """Active, published routes with no active bus assignment in `semester`."""
+    covered = RouteAssignment.objects.filter(semester=semester, is_active=True).values("route_id")
+    return list(
+        Route.objects.filter(is_active=True, status="published")
+        .exclude(pk__in=covered)
+        .defer("geometry")
+        .order_by("name")
+    )
+
+
+def previous_semester(semester):
+    """The most recent other semester that has assignments to copy."""
+    return (
+        Semester.objects.exclude(pk=semester.pk)
+        .filter(routeassignment__isnull=False)
+        .distinct()
+        .order_by("-start_date", "-id")
+        .first()
+    )
+
+
+# ── Setup: copy last semester's buses and drivers ────────────────────────────
+
+def copy_plan(source, target):
+    """
+    What copying `source`'s assignments into `target` would do, without saving.
+
+    A semester's assignments are switched off when it closes, so every assignment
+    of the source is a candidate; when a route, bus or driver appears more than once
+    (a bus swapped mid-semester) the newest row wins. Each row says whether it can be
+    copied and, if not, why.
+    """
+    rows, seen_buses, seen_drivers, seen_pairs = [], set(), set(), set()
+    taken = RouteAssignment.objects.filter(semester=target, is_active=True)
+    taken_buses = set(taken.values_list("bus_id", flat=True))
+    taken_drivers = set(taken.values_list("driver_id", flat=True))
+    taken_pairs = set(taken.values_list("route_id", "bus_id"))
+
+    candidates = (
+        RouteAssignment.objects.filter(semester=source)
+        .select_related("route", "bus", "driver")
+        .defer("route__geometry")
+        .order_by("-created_at", "-id")
+    )
+    for a in candidates:
+        if (a.route_id, a.bus_id) in seen_pairs:
+            continue  # an older row for the same route and bus
+        seen_pairs.add((a.route_id, a.bus_id))
+
+        problem = None
+        if not a.route.is_active or a.route.status != "published":
+            problem = "Route is no longer in use (inactive or not in the current route plan)."
+        elif not a.bus.is_active:
+            problem = "Bus is inactive."
+        elif not a.driver.is_available:
+            problem = "Driver is unavailable."
+        elif a.bus_id in seen_buses:
+            problem = "Bus already used by a newer row in the list."
+        elif a.driver_id in seen_drivers:
+            problem = "Driver already used by a newer row in the list."
+        elif (a.route_id, a.bus_id) in taken_pairs:
+            problem = "Already assigned in this semester."
+        elif a.bus_id in taken_buses:
+            problem = "Bus is already assigned in this semester."
+        elif a.driver_id in taken_drivers:
+            problem = "Driver is already assigned in this semester."
+        else:
+            owners = {x.contractor_id for x in (a.route, a.bus, a.driver) if x.contractor_id}
+            if len(owners) > 1:
+                problem = "Route, bus and driver now belong to different contractors."
+
+        if problem is None:
+            seen_buses.add(a.bus_id)
+            seen_drivers.add(a.driver_id)
+        rows.append({
+            "source_id": a.id,
+            "route_id": a.route_id, "route": a.route.name,
+            "bus_id": a.bus_id, "bus": a.bus.bus_number, "capacity": a.bus.capacity,
+            "driver_id": a.driver_id, "driver": a.driver.name,
+            "ok": problem is None, "problem": problem,
+        })
+
+    rows.sort(key=lambda r: (not r["ok"], r["route"], r["bus"]))
+    return {
+        "source": {"id": source.id, "name": str(source)},
+        "target": {"id": target.id, "name": str(target)},
+        "rows": rows,
+    }
+
+
+def copy_assignments(source, target, source_ids=None):
+    """
+    Copy the chosen rows of copy_plan() into `target`, all or none.
+    `source_ids` limits the copy to those source assignment ids; None copies every
+    row that can be copied. Returns the created assignments.
+    """
+    if not target.is_active:
+        raise SemesterAdminError(
+            f"Activate {target} before copying buses into it. An inactive semester's "
+            f"assignments are switched off automatically."
+        )
+    if target.has_ended:
+        raise SemesterAdminError(f"{target} has already ended.")
+    if source.pk == target.pk:
+        raise SemesterAdminError("Choose a different semester to copy from.")
+
+    with transaction.atomic():
+        # Lock the target so two admins copying at once cannot double-book a bus.
+        Semester.objects.select_for_update().get(pk=target.pk)
+        plan = copy_plan(source, target)
+        wanted = None if source_ids is None else {int(i) for i in source_ids}
+        chosen = [r for r in plan["rows"] if wanted is None or r["source_id"] in wanted]
+        if wanted is not None:
+            blocked = [r for r in chosen if not r["ok"]]
+            if blocked:
+                raise SemesterAdminError(
+                    "Some rows can no longer be copied: "
+                    + "; ".join(f"{r['route']} / {r['bus']}: {r['problem']}" for r in blocked)
+                )
+        chosen = [r for r in chosen if r["ok"]]
+        if not chosen:
+            raise SemesterAdminError("Nothing to copy.")
+        return [
+            RouteAssignment.objects.create(
+                route_id=r["route_id"], bus_id=r["bus_id"], driver_id=r["driver_id"],
+                semester=target, is_active=True,
+            )
+            for r in chosen
+        ]
+
+
+# ── History ──────────────────────────────────────────────────────────────────
+
+def _name(user):
+    return (f"{user.first_name} {user.last_name}".strip() or user.username) if user else ""
+
+
+def history(semester):
+    """
+    Everything that happened in `semester`, grouped route -> bus -> students.
+
+    Built from a fixed number of queries whatever the semester's size. Students
+    who never got a seat (waitlisted, pending, cancelled) are listed per route
+    under `unseated`.
+    """
+    regs = {
+        r.id: r
+        for r in SemesterRegistration.objects.filter(semester=semester)
+        .select_related("student__user", "route", "stop")
+        .defer("route__geometry")
+    }
+    transport = {}
+    for tr in TransportRegistration.objects.filter(semester=semester).order_by("created_at"):
+        transport[tr.student_id] = tr  # newest wins
+    challans = {
+        c.registration_id: c
+        for c in Challan.objects.filter(registration__semester=semester)
+    }
+    fees = {f.student_id: f for f in FeeVerification.objects.filter(semester=semester)}
+    waitlist = {
+        w.registration_id: w
+        for w in Waitlist.objects.filter(registration__semester=semester)
+    }
+    seats = {
+        s.registration_id: s
+        for s in SeatAllocation.objects.filter(registration__semester=semester)
+    }
+    assignments = list(
+        RouteAssignment.objects.filter(semester=semester)
+        .select_related("route", "bus", "driver")
+        .defer("route__geometry")
+        .order_by("route__name", "bus__bus_number")
+    )
+
+    def student_row(reg):
+        p = reg.student
+        tr = transport.get(p.id)
+        challan = challans.get(tr.id) if tr else None
+        fee = fees.get(p.id)
+        seat = seats.get(reg.id)
+        wl = waitlist.get(reg.id)
+        if fee and fee.is_verified:
+            payment = "Verified"
+        elif (challan and challan.status == "paid") or fee:
+            payment = "Paid"
+        elif challan:
+            payment = "Unpaid"
+        else:
+            payment = "No challan"
+        return {
+            "student_id": p.id,
+            "name": _name(p.user),
+            "roll_number": p.roll_number or "",
+            "email": p.user.email,
+            "user_type": p.get_user_type_display(),
+            "stop": reg.stop.name if reg.stop_id else "",
+            "seat": seat.seat_number if seat else None,
+            "status": tr.status if tr else reg.status,
+            "payment": payment,
+            "amount": str(challan.amount) if challan else (str(fee.amount) if fee else ""),
+            "challan_number": f"CHN-{challan.id:04d}" if challan else (fee.challan_number if fee else ""),
+            "waitlist": f"{wl.status} #{wl.position}" if wl else "",
+        }
+
+    routes = {}
+
+    def route_entry(route):
+        if route.id not in routes:
+            routes[route.id] = {
+                "route_id": route.id, "route": route.name, "buses": [], "unseated": [],
+            }
+        return routes[route.id]
+
+    by_assignment = {}
+    for a in assignments:
+        bus = {
+            "assignment_id": a.id, "bus": a.bus.bus_number, "capacity": a.bus.capacity,
+            "driver": a.driver.name, "driver_phone": a.driver.phone,
+            "active": a.is_active, "students": [],
+        }
+        by_assignment[a.id] = bus
+        route_entry(a.route)["buses"].append(bus)
+
+    for reg in sorted(regs.values(), key=lambda r: (r.student.roll_number or "", r.id)):
+        row = student_row(reg)
+        seat = seats.get(reg.id)
+        if seat and seat.route_assignment_id in by_assignment:
+            by_assignment[seat.route_assignment_id]["students"].append(row)
+        else:
+            route_entry(reg.route)["unseated"].append(row)
+
+    for bus in by_assignment.values():
+        bus["students"].sort(key=lambda s: (s["seat"] is None, s["seat"] or 0))
+
+    all_rows = [s for r in routes.values() for b in r["buses"] for s in b["students"]] + [
+        s for r in routes.values() for s in r["unseated"]
+    ]
+    statuses = {}
+    for s in all_rows:
+        statuses[s["status"]] = statuses.get(s["status"], 0) + 1
+    collected = sum(
+        float(c.amount) for c in challans.values() if c.status == "paid"
+    )
+    return {
+        "semester": {
+            "id": semester.id, "name": str(semester),
+            "start_date": semester.start_date, "end_date": semester.end_date,
+            "is_active": semester.is_active, "has_ended": semester.has_ended,
+            "running": is_running(semester),
+        },
+        "summary": {
+            "registrations": len(all_rows),
+            "seated": sum(1 for s in all_rows if s["seat"] is not None),
+            "buses": len(assignments),
+            "routes": len(routes),
+            "paid": sum(1 for s in all_rows if s["payment"] in ("Paid", "Verified")),
+            "collected": collected,
+            "by_status": statuses,
+        },
+        "routes": sorted(routes.values(), key=lambda r: r["route"]),
+    }
+
+
+# ── Export ───────────────────────────────────────────────────────────────────
+
+STUDENT_COLUMNS = [
+    ("Name", "name"), ("Roll No.", "roll_number"), ("Email", "email"), ("Type", "user_type"),
+    ("Stop", "stop"), ("Seat", "seat"), ("Registration", "status"), ("Payment", "payment"),
+    ("Amount", "amount"), ("Challan", "challan_number"), ("Waitlist", "waitlist"),
+]
+
+
+def _sheet_title(text, used):
+    """Excel sheet names: max 31 chars, no []:*?/\\, unique."""
+    clean = "".join("-" if ch in '[]:*?/\\' else ch for ch in text)[:31] or "Sheet"
+    title, n = clean, 2
+    while title.lower() in used:
+        suffix = f" ({n})"
+        title = clean[: 31 - len(suffix)] + suffix
+        n += 1
+    used.add(title.lower())
+    return title
+
+
+def export_xlsx(semester):
+    """The semester as an .xlsx: Summary, All students, then one sheet per bus."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    data = history(semester)
+    wb = Workbook()
+    bold = Font(bold=True)
+    used = set()
+
+    ws = wb.active
+    ws.title = _sheet_title("Summary", used)
+    s = data["summary"]
+    for row in [
+        ("Semester", data["semester"]["name"]),
+        ("Start", str(data["semester"]["start_date"])),
+        ("End", str(data["semester"]["end_date"])),
+        ("Registrations", s["registrations"]),
+        ("Seated", s["seated"]),
+        ("Paid", s["paid"]),
+        ("Fees collected (PKR)", s["collected"]),
+        ("Routes", s["routes"]),
+        ("Buses", s["buses"]),
+        (),
+        ("Route", "Bus", "Driver", "Capacity", "Students"),
+    ]:
+        ws.append(row)
+    ws.cell(row=11, column=1).font = ws.cell(row=11, column=2).font = bold
+    for r in data["routes"]:
+        for b in r["buses"]:
+            ws.append((r["route"], b["bus"], b["driver"], b["capacity"], len(b["students"])))
+        if r["unseated"]:
+            ws.append((r["route"], "No seat", "", "", len(r["unseated"])))
+
+    header = ["Route", "Bus", "Driver"] + [label for label, _ in STUDENT_COLUMNS]
+    all_ws = wb.create_sheet(_sheet_title("All students", used))
+    all_ws.append(header)
+    for cell in all_ws[1]:
+        cell.font = bold
+    for r in data["routes"]:
+        for b in r["buses"]:
+            for st in b["students"]:
+                all_ws.append([r["route"], b["bus"], b["driver"]] + [st[k] for _, k in STUDENT_COLUMNS])
+        for st in r["unseated"]:
+            all_ws.append([r["route"], "No seat", ""] + [st[k] for _, k in STUDENT_COLUMNS])
+
+    for r in data["routes"]:
+        for b in r["buses"]:
+            bws = wb.create_sheet(_sheet_title(f"{b['bus']} {r['route']}", used))
+            bws.append([f"Route: {r['route']}", f"Bus: {b['bus']}", f"Driver: {b['driver']}", f"Capacity: {b['capacity']}"])
+            bws.append([label for label, _ in STUDENT_COLUMNS])
+            for cell in bws[2]:
+                cell.font = bold
+            for st in b["students"]:
+                bws.append([st[k] for _, k in STUDENT_COLUMNS])
+
+    for sheet in wb.worksheets:
+        for col in sheet.columns:
+            width = max((len(str(c.value)) for c in col if c.value is not None), default=8)
+            sheet.column_dimensions[col[0].column_letter].width = min(max(width + 2, 8), 40)
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+# ── Delete ───────────────────────────────────────────────────────────────────
+
+def delete_summary(semester):
+    """What deleting `semester` removes, and whether it is allowed."""
+    reasons = []
+    if is_running(semester):
+        if semester.start_date > timezone.localdate():
+            reasons.append(
+                f"{semester} is the active semester. If it was created by mistake, switch it to "
+                f"inactive first; a semester that has not started can then be deleted."
+            )
+        else:
+            reasons.append(
+                f"{semester} is running (it ends {semester.end_date}). A running semester cannot be deleted."
+            )
+    regs = SemesterRegistration.objects.filter(semester=semester)
+    return {
+        "semester": {"id": semester.id, "name": str(semester), "confirm_text": semester.name},
+        "deletable": not reasons,
+        "reasons": reasons,
+        "counts": {
+            "transport_registrations": TransportRegistration.objects.filter(semester=semester).count(),
+            "semester_registrations": regs.count(),
+            "seat_allocations": SeatAllocation.objects.filter(registration__semester=semester).count(),
+            "challans": Challan.objects.filter(registration__semester=semester).count(),
+            "fee_verifications": FeeVerification.objects.filter(semester=semester).count(),
+            "waitlist_entries": Waitlist.objects.filter(registration__semester=semester).count(),
+            "route_change_requests": RouteChangeRequest.objects.filter(registration__semester=semester).count(),
+            "bus_assignments": RouteAssignment.objects.filter(semester=semester).count(),
+        },
+        "kept": {
+            "complaints_unlinked": Complaint.objects.filter(semester=semester).count(),
+        },
+    }
+
+
+def delete_semester(semester, confirm_text):
+    """Delete `semester` and everything recorded in it. Buses, routes, stops and
+    drivers are shared and untouched; complaints keep their text and lose the link."""
+    summary = delete_summary(semester)
+    if not summary["deletable"]:
+        raise SemesterAdminError(" ".join(summary["reasons"]))
+    if (confirm_text or "").strip() != semester.name.strip():
+        raise SemesterAdminError(f'Type the semester name "{semester.name}" exactly to confirm.')
+    # Deleting seats would otherwise promote waitlisted students into the
+    # semester being removed (signals.promote_waitlist_on_seat_release).
+    with suppress_promotion(), transaction.atomic():
+        Waitlist.objects.filter(registration__semester=semester).delete()
+        semester.delete()
+    return summary

@@ -73,6 +73,7 @@ const adminGroups = [
     label: "Operations",
     links: [
       { to: "/admin/semesters",               label: "Semesters",           icon: "semester",   module: "semesters" },
+      { to: "/admin/semester-history",        label: "Semester History",    icon: "log",        module: "semesters" },
       { to: "/admin/student-bus-assignments", label: "Bus Assignments",     icon: "seat",       module: "seats" },
       { to: "/admin/waitlist",                label: "Waiting List",        icon: "waitlist",   module: "seats" },
       { to: "/admin/feeverifications",        label: "Fee Verifications",   icon: "fee",        module: "fees" },
