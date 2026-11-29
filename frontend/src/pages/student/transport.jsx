@@ -113,7 +113,8 @@ function nextStep({ normStatus, seat, isWaitlisted, isSeatHeld, hasSubmittedFee,
   if (normStatus === "rejected") {
     return { tone: "danger", title: "Registration rejected", text: "Contact the transport office for the reason and what to do next.", action: { label: "Contact the office", to: "/student/complaints" } };
   }
-  if (seat) {
+  // A held seat is not yours until the fee is paid; it falls through to "Pay your transport fee".
+  if (seat && !isSeatHeld) {
     return { tone: "success", title: "You're all set", text: `Seat #${seat.seat_number} is yours for this semester. Track your bus live on the day.`, action: { label: "Open live bus map", to: "/student/map" }, secondary: { label: "Request route change", to: "/student/route-change" } };
   }
   if (isWaitlisted) {
