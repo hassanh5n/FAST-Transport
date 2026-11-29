@@ -443,3 +443,33 @@ class DeactivatedSemesterTests(SemesterAdminFixture):
     def test_its_challans_are_not_awaiting_payment(self):
         rows = self.client.get("/api/fee-verifications/list/").json()
         self.assertFalse([r for r in rows if r.get("awaiting_payment")])
+
+
+class PastSemesterIsHistoryTests(SemesterAdminFixture):
+    """After an admin switches to a new semester, admin work lists show only it."""
+
+    def setUp(self):
+        super().setUp()
+        # Spring is the running semester; Fall is over (fixture: inactive, ended).
+        self.spring.start_date = _day(-1)
+        self.spring.save()
+        self.old_sr, _ = self.ride(self.student("FALL1"), self.fall, self.a1, seat=1)
+
+    def test_bus_assignments_list_only_the_running_semester(self):
+        a_new = RouteAssignment.objects.create(route=self.route, bus=self.bus2, driver=self.d2,
+                                               semester=self.spring, is_active=True)
+        self.ride(self.student("SPR1"), self.spring, a_new, seat=1)
+        rows = self.client.get("/api/seat-allocations/current-allocations/").json()
+        self.assertEqual([r["roll_number"] for r in rows], ["SPR1"])
+
+    def test_old_route_change_request_is_not_open_and_cannot_be_approved(self):
+        from apps.transport.models import RouteChangeRequest
+        rcr = RouteChangeRequest.objects.create(
+            registration=self.old_sr, current_route=self.route, requested_route=self.route2,
+            requested_stop=self.stop, status="Pending")
+        stats = self.client.get("/api/dashboard/").json()["stats"]
+        self.assertEqual(stats["open_route_change_requests"], 0)
+        res = self.client.post(f"/api/route-change-requests/{rcr.id}/approve/")
+        self.assertEqual(res.status_code, 400, res.content)
+        rcr.refresh_from_db()
+        self.assertEqual(rcr.status, "Pending")

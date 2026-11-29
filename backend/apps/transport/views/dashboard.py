@@ -138,7 +138,8 @@ class DashboardView(APIView):
                     active_routes=Route.objects.filter(is_active=True),
                     active_route_assignments=RouteAssignment.objects.filter(is_active=True),
                     pending_complaints=Complaint.objects.filter(status="Pending"),
-                    open_route_change_requests=RouteChangeRequest.objects.filter(status="Pending"),
+                    open_route_change_requests=RouteChangeRequest.objects.filter(
+                        current_semester_q("registration__semester__"), status="Pending"),
                     unverified_fees=FeeVerification.objects.filter(is_verified=False),
                     pending_maintenance=MaintenanceSchedule.objects.filter(status="Pending"),
                 ),

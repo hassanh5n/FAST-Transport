@@ -415,6 +415,7 @@ class SeatAllocationViewSet(viewsets.ModelViewSet):
             )
             .annotate(has_verified_fee=Exists(verified_fee_exists), has_seat=Exists(seat_exists))
             .filter(has_verified_fee=True, has_seat=False)
+            .filter(current_semester_q())  # past semesters are history, not work to do
             .order_by("semester__name", "student__roll_number")
         )
 
@@ -459,6 +460,7 @@ class SeatAllocationViewSet(viewsets.ModelViewSet):
             )
             .annotate(has_verified_fee=Exists(verified_fee_exists))
             .filter(has_verified_fee=True)
+            .filter(current_semester_q("registration__semester__"))  # last semester's seats are history
             .order_by("registration__semester__name", "registration__student__roll_number")
         )
 
@@ -890,6 +892,12 @@ class RouteChangeRequestViewSet(viewsets.ModelViewSet):
  
         if rcr.status != "Pending":
             return Response({"detail": "Only pending requests can be approved."}, status=400)
+
+        if not rcr.registration.semester.is_active or rcr.registration.semester.has_ended:
+            return Response({"detail": (
+                f"This request is for {rcr.registration.semester.name}, which is no longer the "
+                f"active semester. Reject it instead."
+            )}, status=400)
  
         registration = rcr.registration
         semester = registration.semester
