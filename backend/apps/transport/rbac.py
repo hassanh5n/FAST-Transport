@@ -90,6 +90,8 @@ PATH_RULES = [
     # A semester's history and export list students, so they are not public to staff.
     (r"^semesters/\d+/(history|export|delete-preview)/", "semesters", ("students", "export"),       False),
     (r"^semesters/\d+/(setup|copy-plan|copy-assignments)/", "semesters", ("fleet",),                False),
+    # Giving a student a seat is seat-allocation work, whichever page it is done from.
+    (r"^semesters/\d+/seat-student/",              "seats",          (),                               False),
     (r"^semesters/",                                "semesters",      (),                               True),
     (r"^routes/\d+/(overview|map-detail)/",         "routes",         ("fleet", "seats"),               False),
     (r"^(routes|stops|routestops)/",                "routes",         (),                               True),

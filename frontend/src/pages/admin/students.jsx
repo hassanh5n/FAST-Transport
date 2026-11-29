@@ -6,6 +6,13 @@ import { getStudents } from "../../services/transportService";
 import { colors, input as inputStyle } from "../../theme";
 import { TRANSPORT_STATUS, transportStatusMeta } from "../../utils/transportStatus";
 
+const REGISTRATION_STEP = {
+  Pending: "Pending (no seat yet)",
+  "Seat Held": "Seat held, fee unpaid",
+  payment_submitted: "Payment submitted",
+  Waitlisted: "Waitlisted",
+};
+
 function StudentsPage() {
   const [students, setStudents] = useState([]);
   const [query, setQuery] = useState("");
@@ -58,7 +65,16 @@ function StudentsPage() {
       label: "Transport",
       render: (row) => {
         const meta = transportStatusMeta(row.transport_status);
-        return <Pill label={meta.label} variant={meta.variant} />;
+        // "Applying" covers several steps; show which one (Pending, Seat Held, Waitlisted...).
+        const step = row.transport_status === "applying" && row.registration_status
+          ? (REGISTRATION_STEP[row.registration_status] || row.registration_status)
+          : null;
+        return (
+          <span style={{ display: "inline-flex", flexDirection: "column", gap: "3px", alignItems: "flex-start" }}>
+            <Pill label={meta.label} variant={meta.variant} />
+            {step && <span style={{ fontSize: "11.5px", color: colors.textSecondary }}>{step}</span>}
+          </span>
+        );
       },
     },
   ];

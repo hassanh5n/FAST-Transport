@@ -94,6 +94,9 @@ export const copySemesterAssignments = (id, sourceId, sourceIds) =>
 export const getSemesterHistory = (id) => api.get(`/api/semesters/${id}/history/`, { noCache: true });
 export const exportSemester = (id) => api.get(`/api/semesters/${id}/export/`, { noCache: true, responseType: "blob" });
 export const getSemesterDeletePreview = (id) => api.get(`/api/semesters/${id}/delete-preview/`, { noCache: true });
+// Seat a student the history lists without a seat (paid under the old flow, or stuck at Pending).
+export const seatSemesterStudent = (id, registrationId) =>
+  api.post(`/api/semesters/${id}/seat-student/`, { registration_id: registrationId });
 
 export const getComplaints = () => api.get("/api/complaints/");
 export const createComplaint = (data) => api.post("/api/complaints/", data);

@@ -66,6 +66,12 @@ class TransportRegistrationSerializer(serializers.ModelSerializer):
     )
     semester = serializers.PrimaryKeyRelatedField(read_only=True)
     stop = serializers.PrimaryKeyRelatedField(read_only=True)
+    # In the running semester (active, not past its end date). A student keeps
+    # every old row, so pages showing "your registration" must skip the rest.
+    is_current = serializers.SerializerMethodField()
+
+    def get_is_current(self, obj):
+        return bool(obj.semester.is_active and not obj.semester.has_ended)
 
     class Meta:
         model = TransportRegistration
@@ -74,7 +80,7 @@ class TransportRegistrationSerializer(serializers.ModelSerializer):
             "semester_id", "stop_id", "route_stop_id",
             "semester", "stop",
             "semester_name", "stop_name", "route_name",
-            "status", "fee_amount", "is_paid", "created_at",
+            "status", "fee_amount", "is_paid", "created_at", "is_current",
         ]
         read_only_fields = ["student", "route", "created_at"]
 

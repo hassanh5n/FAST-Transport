@@ -7,7 +7,8 @@ import { Banner, Pill, Spinner } from "../../components/ui";
 import { DeleteSemesterDialog } from "../../components/SemesterDialogs";
 import { downloadSemesterExport } from "../../utils/semesterExport";
 import { colors, fonts, radius, btn, input as inputStyle } from "../../theme";
-import { getSemesters, getSemesterHistory } from "../../services/transportService";
+import { getSemesters, getSemesterHistory, seatSemesterStudent } from "../../services/transportService";
+import { can } from "../../utils/permissions";
 
 const PAYMENT_VARIANT = { Verified: "success", Paid: "info", Unpaid: "warning", "No challan": "neutral" };
 
@@ -20,10 +21,12 @@ const studentColumns = [
   { key: "payment", label: "Payment", render: (r) => <Pill label={r.payment} variant={PAYMENT_VARIANT[r.payment] || "neutral"} /> },
   { key: "amount", label: "Amount", render: (r) => (r.amount ? `PKR ${r.amount}` : "—") },
 ];
-const unseatedColumns = [
-  ...studentColumns.filter((c) => c.key !== "seat"),
-  { key: "waitlist", label: "Waiting list", render: (r) => r.waitlist || "—" },
-];
+const SEAT_ACTION_LABEL = { seat: "Give seat", allocate: "Retry seat" };
+const SEAT_ACTION_HINT = {
+  seat: "Paid but never seated: puts them on the emptiest bus of their route.",
+  allocate: "Stuck at Pending: runs the registration step again (seat and a challan at the current fee, or the waiting list).",
+};
+const isPaid = (r) => r.payment === "Paid" || r.payment === "Verified";
 
 function semesterState(s) {
   if (!s) return null;
@@ -44,6 +47,10 @@ function SemesterHistory() {
   const [query, setQuery] = useState("");
   const [exporting, setExporting] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [seating, setSeating] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const canSeat = can("seats", "manage");
 
   const selectedId = params.get("semester") || "";
 
@@ -69,7 +76,48 @@ function SemesterHistory() {
       .catch((err) => { if (current) { setData(null); setError(err.response?.data?.detail || "Failed to load this semester."); } })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
-  }, [selectedId]);
+  }, [selectedId, reloadKey]);
+
+  useEffect(() => { setNotice(null); }, [selectedId]);
+
+  const seatStudent = async (row) => {
+    setSeating(row.registration_id);
+    setNotice(null);
+    try {
+      const res = await seatSemesterStudent(selectedId, row.registration_id);
+      const r = res.data;
+      setNotice({
+        variant: "success",
+        text: r.seat
+          ? `${row.name}: seat ${r.seat} on ${r.bus} (${r.status}).`
+          : `${row.name}: every bus on the route is full, so they are on the waiting list (not charged).`,
+      });
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      setNotice({ variant: "danger", text: `${row.name}: ${err.response?.data?.detail || "could not seat this student."}` });
+    } finally {
+      setSeating(null);
+    }
+  };
+
+  const unseatedColumns = [
+    ...studentColumns.filter((c) => c.key !== "seat"),
+    { key: "waitlist", label: "Waiting list", render: (r) => r.waitlist || "—" },
+    ...(canSeat ? [{
+      key: "seat_action", label: "",
+      render: (r) => r.seat_action ? (
+        <button
+          type="button"
+          style={{ ...btn.primary, padding: "6px 12px", fontSize: "12px" }}
+          title={SEAT_ACTION_HINT[r.seat_action]}
+          disabled={seating !== null}
+          onClick={() => seatStudent(r)}
+        >
+          {seating === r.registration_id ? "Working…" : SEAT_ACTION_LABEL[r.seat_action]}
+        </button>
+      ) : null,
+    }] : []),
+  ];
 
   const selected = semesters.find((s) => String(s.id) === selectedId);
 
@@ -135,6 +183,7 @@ function SemesterHistory() {
       </div>
 
       {error && <Banner variant="danger">{error}</Banner>}
+      {notice && <Banner variant={notice.variant}>{notice.text}</Banner>}
       {loading && <Spinner />}
 
       {!loading && data && (
@@ -153,6 +202,14 @@ function SemesterHistory() {
             <Stat label="Routes" value={sum.routes} />
             <Stat label="Buses" value={sum.buses} />
           </div>
+
+          {sum.paid_without_seat > 0 && (
+            <Banner variant="warning">
+              {sum.paid_without_seat} student{sum.paid_without_seat === 1 ? " has" : "s have"} paid but {sum.paid_without_seat === 1 ? "has" : "have"} no seat
+              (registered before seats were given at registration).
+              {canSeat && data.semester.running ? " Use Give seat under each route's “Without a seat” list." : ""}
+            </Banner>
+          )}
 
           {routes.length === 0 && (
             <Banner variant="info">{query ? "Nothing matches this search." : "No buses or registrations were recorded in this semester."}</Banner>
@@ -181,8 +238,11 @@ function SemesterHistory() {
                 ))}
                 {r.unseated.length > 0 && (
                   <div style={st.bus}>
-                    <div style={st.busHeader}><strong>Without a seat</strong><span style={st.muted}>pending, waitlisted or cancelled</span></div>
-                    <Table columns={unseatedColumns} rows={r.unseated} />
+                    <div style={st.busHeader}><strong>Without a seat</strong><span style={st.muted}>registered on this route but not on any of its buses</span></div>
+                    <Table
+                      columns={unseatedColumns}
+                      rows={[...r.unseated].sort((a, b) => Number(isPaid(b) && !!b.seat_action) - Number(isPaid(a) && !!a.seat_action))}
+                    />
                   </div>
                 )}
               </div>

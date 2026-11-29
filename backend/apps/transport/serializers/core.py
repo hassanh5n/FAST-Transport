@@ -61,6 +61,14 @@ class StudentProfileWithStatusSerializer(StudentProfileSerializer):
 
     # "none" (site account only), "applying" or "registered" this semester.
     transport_status = serializers.SerializerMethodField()
+    # The exact step behind "applying" (Pending, Seat Held, Waitlisted...), or None.
+    registration_status = serializers.SerializerMethodField()
+
+    def get_registration_status(self, obj):
+        from ..transport_status import transport_status_for
+        if hasattr(obj, "current_registration_status"):
+            return obj.current_registration_status
+        return transport_status_for(obj)["registration_status"]
 
     def get_transport_status(self, obj):
         from ..transport_status import classify, transport_status_for

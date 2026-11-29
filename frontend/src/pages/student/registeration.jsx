@@ -8,17 +8,8 @@ import RouteMap from "../../components/maps/RouteMap";
 import RegistrationStatus from "./RegistrationStatus";
 import RegistrationSteps from "./RegistrationSteps";
 import { getSemesters, createRegistration, getRegistration, getChallan, getEligibleRouteStops, getDashboard } from "../../services/transportService";
-import { openSemesters, feeFor, formatPKR, formatDate } from "./transportHelpers";
+import { openSemesters, feeFor, formatPKR, formatDate, pickCurrentRegistration as pickRegistration } from "./transportHelpers";
 import { refreshTransportStatus } from "../../utils/transportStatus";
-
-// A passenger accumulates one row per attempt. The live registration is
-// whichever is not cancelled; if every row is cancelled we keep the newest so
-// the page can offer to register again.
-function pickRegistration(payload) {
-  const list = payload?.results ?? payload;
-  if (!Array.isArray(list) || list.length === 0) return null;
-  return list.find((r) => r.status !== "Cancelled") || list[list.length - 1];
-}
 
 const sectionH = { margin: 0, fontSize: 15, fontWeight: 700, color: colors.textPrimary, fontFamily: fonts.heading };
 

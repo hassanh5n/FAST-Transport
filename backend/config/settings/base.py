@@ -177,6 +177,14 @@ CRIME_RISK_CELL_DEGREES = float(os.environ.get('CRIME_RISK_CELL_DEGREES', '0.005
 # service area so a misconfigured feed cannot create a world-sized grid.
 CRIME_RISK_BBOX = os.environ.get('CRIME_RISK_BBOX', '24.60,66.70,25.35,67.50')
 
+# ── Time zone ─────────────────────────────────────────────────────────────────
+# Karachi time. Without this Django uses America/Chicago: a deadline typed as
+# 23:59 was saved 11 hours late, semesters ended at Chicago midnight and emails
+# quoted Chicago times. Values are still stored in UTC (USE_TZ), so rows saved
+# before this keep their exact moment.
+TIME_ZONE = 'Asia/Karachi'
+USE_TZ = True
+
 # ── CORS ──────────────────────────────────────────────────────────────────────
 # Set in dev.py / prod.py — never allow all in base.
 CORS_ALLOW_ALL_ORIGINS = False

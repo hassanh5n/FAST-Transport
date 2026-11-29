@@ -12,6 +12,22 @@ export function openSemesters(semesters) {
   return (Array.isArray(semesters) ? semesters : []).filter(acceptsRegistrations);
 }
 
+const CLOSED_REGISTRATION = ["Cancelled", "Rejected", "Ended"];
+
+// The passenger's registration for the running semester, or null. A passenger keeps
+// one row per attempt and per semester; only rows the backend marks is_current
+// count, so last semester's registration never hides the form for the new one.
+// The open row wins; if every current row is closed, the newest is kept so the
+// page can offer to register again. (A backend without is_current: every row counts.)
+export function pickCurrentRegistration(payload) {
+  const list = payload?.results ?? payload;
+  if (!Array.isArray(list)) return null;
+  const current = list
+    .filter((r) => r.is_current !== false)
+    .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) || (b.id - a.id));
+  return current.find((r) => !CLOSED_REGISTRATION.includes(r.status)) || current[0] || null;
+}
+
 // Faculty accounts have no roll number. user_type comes from the dashboard
 // API; the roll-number check covers older backends that do not send it.
 export function isFacultyProfile(profile) {

@@ -205,6 +205,18 @@ class SemesterViewSet(viewsets.ModelViewSet):
         response["Content-Disposition"] = f'attachment; filename="{filename}_transport.xlsx"'
         return response
 
+    @action(detail=True, methods=["post"], url_path="seat-student", permission_classes=[IsAdmin])
+    def seat_student(self, request, pk=None):
+        """Body: {registration_id}. Seat a student the history lists without a seat
+        (see semester_admin.seat_student)."""
+        try:
+            result = semester_admin.seat_student(self.get_object(), request.data.get("registration_id"))
+        except semester_admin.SemesterAdminError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        except (TypeError, ValueError):
+            return Response({"detail": "registration_id is required."}, status=400)
+        return Response(result)
+
     @action(detail=True, methods=["get"], url_path="delete-preview", permission_classes=[IsAdmin])
     def delete_preview(self, request, pk=None):
         return Response(semester_admin.delete_summary(self.get_object()))
@@ -265,6 +277,7 @@ def students_list(request):
             "batch": s.batch,
             "phone": s.phone,
             "transport_status": classify(s.current_registration_status),
+            "registration_status": s.current_registration_status,
         })
 
     return Response(data)

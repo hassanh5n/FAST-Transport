@@ -8,13 +8,7 @@ import { Spinner, Banner } from "../../components/ui";
 import { btn, colors, fonts } from "../../theme";
 import { getRegistration } from "../../services/transportService";
 import { ChallanView } from "./ChallanPage";
-
-// Same rule as the Register page: the live registration is the one that is not cancelled.
-function pickRegistration(payload) {
-  const list = payload?.results ?? payload;
-  if (!Array.isArray(list) || list.length === 0) return null;
-  return list.find((r) => r.status !== "Cancelled") || list[list.length - 1];
-}
+import { pickCurrentRegistration as pickRegistration } from "./transportHelpers";
 
 function EmptyState({ title, text, action, onAction }) {
   return (

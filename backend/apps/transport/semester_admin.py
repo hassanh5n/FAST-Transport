@@ -34,7 +34,16 @@ from .models import (
     TransportRegistration,
     Waitlist,
 )
-from .seatallocation import suppress_promotion
+from .seatallocation import (
+    _buses_emptiest_first,
+    _transport_registration_for,
+    allocate_seat_for_student,
+    allocate_seat_on_assignment,
+    issue_challan,
+    payment_settled,
+    suppress_promotion,
+)
+from .transport_status import CLOSED_STATUSES
 
 
 class SemesterAdminError(Exception):
@@ -262,6 +271,8 @@ def history(semester):
             "amount": str(challan.amount) if challan else (str(fee.amount) if fee else ""),
             "challan_number": f"CHN-{challan.id:04d}" if challan else (fee.challan_number if fee else ""),
             "waitlist": f"{wl.status} #{wl.position}" if wl else "",
+            "registration_id": reg.id,
+            "seat_action": _seat_action(semester, tr, seat, wl, payment),
         }
 
     routes = {}
@@ -316,11 +327,102 @@ def history(semester):
             "buses": len(assignments),
             "routes": len(routes),
             "paid": sum(1 for s in all_rows if s["payment"] in ("Paid", "Verified")),
+            "paid_without_seat": sum(
+                1 for r in routes.values() for s in r["unseated"]
+                if s["payment"] in ("Paid", "Verified") and s["status"] not in CLOSED_STATUSES
+            ),
             "collected": collected,
             "by_status": statuses,
         },
         "routes": sorted(routes.values(), key=lambda r: r["route"]),
     }
+
+
+def _seat_action(semester, tr, seat, wl, payment):
+    """
+    What an admin can do for a student with no seat, or None.
+
+    "seat": paid but never seated (registered under the old flow, which approved
+    on payment without allocating). "allocate": stuck at Pending with no seat and
+    not queued, so run the normal registration step again. Only in a semester
+    that is still on; history of an ended one is read-only.
+    """
+    if seat or tr is None or tr.status in CLOSED_STATUSES:
+        return None
+    if semester.has_ended or not semester.is_active:
+        return None
+    if payment in ("Paid", "Verified"):
+        return "seat"
+    if tr.status == "Pending" and not (wl and wl.status in ("waiting", "offered")):
+        return "allocate"
+    return None
+
+
+def seat_student(semester, registration_id):
+    """
+    Give a student with no seat one, through the same code the app uses.
+
+    Paid: the emptiest active bus on their route; if every bus is full this
+    refuses rather than queueing someone who has already paid. Unpaid and stuck
+    at Pending: the registration step again, so the student ends up Seat Held
+    with a challan at the current fee and deadline, or Waitlisted with no charge.
+    Returns {"result", "seat", "bus", "status"}.
+    """
+    if semester.has_ended or not semester.is_active:
+        raise SemesterAdminError(f"{semester} is not running, so its seats cannot change.")
+    reg = (
+        SemesterRegistration.objects.select_related("student__user", "route", "semester")
+        .defer("route__geometry")
+        .filter(pk=registration_id, semester=semester)
+        .first()
+    )
+    if reg is None:
+        raise SemesterAdminError("Registration not found in this semester.")
+    if SeatAllocation.objects.filter(registration=reg).exists():
+        raise SemesterAdminError("This student already has a seat.")
+    tr = _transport_registration_for(reg)
+    if tr is None or tr.status in CLOSED_STATUSES:
+        raise SemesterAdminError("This registration is closed (cancelled, rejected or ended).")
+
+    def seated(result):
+        alloc = SeatAllocation.objects.select_related("route_assignment__bus").get(registration=reg)
+        return {"result": result, "seat": alloc.seat_number,
+                "bus": alloc.route_assignment.bus.bus_number, "status": tr.status}
+
+    with transaction.atomic():
+        if payment_settled(reg):
+            buses = _buses_emptiest_first(reg.route, semester)
+            if not buses:
+                raise SemesterAdminError(f"{reg.route.name} has no active bus in {semester}.")
+            for assignment in buses:
+                result = allocate_seat_on_assignment(reg, assignment)
+                if result == "Seat Allocated":
+                    tr.status, tr.is_paid = "Approved", True
+                    tr.save(update_fields=["status", "is_paid"])
+                    return seated(result)
+                if result != "Bus is full":
+                    raise SemesterAdminError(result)
+            raise SemesterAdminError(
+                f"Every bus on {reg.route.name} is full. Add a bus to the route, then try again."
+            )
+
+        if tr.status != "Pending":
+            raise SemesterAdminError(
+                f"This student is {tr.status}; the normal flow already handles them."
+            )
+        result = allocate_seat_for_student(reg)
+        if result == "Seat Allocated":
+            tr.status = "Seat Held"
+            tr.save(update_fields=["status"])
+            issue_challan(tr)  # current fee and a payment deadline
+            return seated(result)
+        if result == "Added to Waitlist":
+            tr.status = "Waitlisted"
+            tr.save(update_fields=["status"])
+            # Waitlisted students are not charged; drop a challan left by the old flow.
+            Challan.objects.filter(registration=tr, status="unpaid").delete()
+            return {"result": result, "seat": None, "bus": None, "status": tr.status}
+        raise SemesterAdminError(result)
 
 
 # ── Export ───────────────────────────────────────────────────────────────────

@@ -343,7 +343,34 @@ def list_fee_verifications(request):
         }
         for f in fees
     ]
-    return Response(data)
+
+    # Students holding a seat whose challan is still unpaid: the list a fees admin
+    # chases. No FeeVerification exists until they pay, so they are added here.
+    unpaid = (
+        Challan.objects.filter(status="unpaid")
+        .exclude(registration__status__in=CLOSED_STATUSES)
+        .select_related("student__user", "registration__semester")
+        .order_by("payment_due_at", "id")
+    )
+    awaiting = [
+        {
+            "id": f"challan-{c.id}",
+            "roll_number": c.student.roll_number,
+            "student_name": full_name(c.student.user),
+            "semester": c.registration.semester.name,
+            "amount": str(c.amount),
+            "challan_number": f"CHN-{c.id:04d}",
+            "is_verified": False,
+            "awaiting_payment": True,
+            "registration_status": c.registration.status,
+            "payment_due_at": c.payment_due_at,
+            "verified_by": None,
+            "verified_at": None,
+            "created_at": c.created_at,
+        }
+        for c in unpaid
+    ]
+    return Response(awaiting + data)
 
 
 # ── Stripe Payment + OTP Verification ────────────────────────────────────────

@@ -268,3 +268,155 @@ class DeleteTests(SemesterAdminFixture):
         logs = AdminActivityLog.objects.filter(action="delete")
         self.assertEqual(logs.count(), 1)
         self.assertIn("Fall 2026", logs.get().description)
+
+
+class SeatStudentTests(SemesterAdminFixture):
+    """Students the old flow left without a seat can be seated from Semester History."""
+
+    def setUp(self):
+        super().setUp()
+        # Fall is the running semester here, with one 2-seat bus on R-1.
+        self.fall.end_date = _day(60)
+        self.fall.is_active = True
+        self.fall.save()
+        self.spring.is_active = False
+        self.spring.save()
+        self.a1.is_active = True
+        self.a1.save()
+
+    def legacy(self, roll, status, paid, fee=45000):
+        """A registration from before seats were allocated at registration time."""
+        p = self.student(roll)
+        sr = SemesterRegistration.objects.create(
+            student=p, semester=self.fall, route=self.route, stop=self.stop,
+            status="Confirmed" if paid else "Pending")
+        tr = TransportRegistration.objects.create(
+            student=p, semester=self.fall, route=self.route, stop=self.stop,
+            status=status, fee_amount=fee, is_paid=paid)
+        Challan.objects.create(registration=tr, student=p, amount=fee, status="paid" if paid else "unpaid")
+        if paid:
+            # bulk_create skips the post_save seat allocation: in May there was no bus
+            # to seat them on, which is how these rows were left seatless.
+            FeeVerification.objects.bulk_create([
+                FeeVerification(student=p, semester=self.fall, amount=fee, is_verified=True)])
+        return sr, tr
+
+    def seat(self, sr):
+        return self.client.post(f"/api/semesters/{self.fall.id}/seat-student/",
+                                {"registration_id": sr.id}, format="json")
+
+    def unseated_rows(self):
+        body = self.client.get(f"/api/semesters/{self.fall.id}/history/").json()
+        return body, {s["roll_number"]: s for r in body["routes"] for s in r["unseated"]}
+
+    def test_history_offers_the_right_action(self):
+        self.legacy("PAID", "Approved", paid=True)
+        self.legacy("STUCK", "Pending", paid=False, fee=5000)
+        self.legacy("GONE", "Cancelled", paid=False)
+        body, rows = self.unseated_rows()
+        self.assertEqual(rows["PAID"]["seat_action"], "seat")
+        self.assertEqual(rows["STUCK"]["seat_action"], "allocate")
+        self.assertIsNone(rows["GONE"]["seat_action"])
+        self.assertEqual(body["summary"]["paid_without_seat"], 1)
+
+    def test_paid_student_gets_a_seat_and_stays_approved(self):
+        sr, tr = self.legacy("PAID", "Approved", paid=True)
+        res = self.seat(sr)
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["bus"], "BUS-1")
+        self.assertEqual(SeatAllocation.objects.get(registration=sr).route_assignment, self.a1)
+        tr.refresh_from_db()
+        sr.refresh_from_db()
+        self.assertEqual((tr.status, sr.status), ("Approved", "Confirmed"))
+
+    def test_paid_student_is_not_waitlisted_when_the_bus_is_full(self):
+        for roll in ("F1", "F2"):
+            self.ride(self.student(roll), self.fall, self.a1, seat=int(roll[1]))
+        sr, _ = self.legacy("PAID", "Approved", paid=True)
+        res = self.seat(sr)
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("full", res.json()["detail"])
+        self.assertFalse(Waitlist.objects.filter(registration=sr).exists())
+
+    def test_stuck_pending_student_goes_through_the_normal_flow(self):
+        sr, tr = self.legacy("STUCK", "Pending", paid=False, fee=5000)
+        res = self.seat(sr)
+        self.assertEqual(res.status_code, 200, res.content)
+        tr.refresh_from_db()
+        self.assertEqual(tr.status, "Seat Held")
+        challan = Challan.objects.get(registration=tr)
+        self.assertEqual(challan.amount, self.fall.transport_fee)  # not the old 5000
+        self.assertIsNotNone(challan.payment_due_at)
+
+    def test_stuck_pending_student_on_a_full_route_is_queued_and_not_charged(self):
+        for roll in ("F1", "F2"):
+            self.ride(self.student(roll), self.fall, self.a1, seat=int(roll[1]))
+        sr, tr = self.legacy("STUCK", "Pending", paid=False, fee=5000)
+        self.assertEqual(self.seat(sr).status_code, 200)
+        tr.refresh_from_db()
+        self.assertEqual(tr.status, "Waitlisted")
+        self.assertFalse(Challan.objects.filter(registration=tr).exists())
+        self.assertTrue(Waitlist.objects.filter(registration=sr).exists())
+
+    def test_cancelled_or_seated_students_are_refused(self):
+        sr, _ = self.legacy("GONE", "Cancelled", paid=False)
+        self.assertEqual(self.seat(sr).status_code, 400)
+        seated, _ = self.ride(self.student("SEATED"), self.fall, self.a1, seat=1)
+        self.assertEqual(self.seat(seated).status_code, 400)
+
+    def test_ended_semester_is_read_only(self):
+        sr, _ = self.legacy("PAID", "Approved", paid=True)
+        self.fall.end_date = _day(-1)
+        self.fall.save()
+        self.assertEqual(self.seat(sr).status_code, 400)
+        self.assertFalse(SeatAllocation.objects.filter(registration=sr).exists())
+
+
+class AdminVisibilityTests(SemesterAdminFixture):
+    def test_students_list_says_which_applying_step(self):
+        p = self.student("APP")
+        TransportRegistration.objects.create(
+            student=p, semester=self.spring, route=self.route, stop=self.stop, status="Seat Held")
+        body = self.client.get("/api/students/").json()
+        rows = {r["roll_number"]: r for r in (body["results"] if isinstance(body, dict) else body)}
+        self.assertEqual(rows["APP"]["transport_status"], "applying")
+        self.assertEqual(rows["APP"]["registration_status"], "Seat Held")
+
+    def test_fee_list_includes_unpaid_challans_as_awaiting_payment(self):
+        p = self.student("OWES")
+        tr = TransportRegistration.objects.create(
+            student=p, semester=self.spring, route=self.route, stop=self.stop, status="Seat Held")
+        Challan.objects.create(registration=tr, student=p, amount=50000, status="unpaid")
+        gone = TransportRegistration.objects.create(
+            student=self.student("GONE"), semester=self.spring, route=self.route, stop=self.stop,
+            status="Cancelled")
+        Challan.objects.create(registration=gone, student=gone.student, amount=50000, status="unpaid")
+        rows = self.client.get("/api/fee-verifications/list/").json()
+        awaiting = [r for r in rows if r.get("awaiting_payment")]
+        self.assertEqual([r["roll_number"] for r in awaiting], ["OWES"])
+        self.assertEqual(awaiting[0]["registration_status"], "Seat Held")
+
+
+class CurrentRegistrationFlagTests(SemesterAdminFixture):
+    def test_only_the_running_semesters_registration_is_current(self):
+        p = self.student("STU")
+        for sem, status in ((self.fall, "Approved"), (self.spring, "Pending")):
+            TransportRegistration.objects.create(
+                student=p, semester=sem, route=self.route, stop=self.stop, status=status)
+        self.client.force_authenticate(p.user)
+        body = self.client.get("/api/transport-registrations/").json()
+        rows = body["results"] if isinstance(body, dict) else body
+        self.assertEqual({r["semester_name"]: r["is_current"] for r in rows},
+                         {"Fall 2026": False, "Spring 2027": True})
+
+
+class DeadlineTimeZoneTests(SemesterAdminFixture):
+    def test_a_deadline_typed_in_the_form_means_karachi_time(self):
+        # The admin form sends <input type="datetime-local"> text with no zone.
+        res = self.client.patch(f"/api/semesters/{self.spring.id}/",
+                                {"registration_deadline": "2027-01-31T23:59"}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.spring.refresh_from_db()
+        self.assertEqual(self.spring.registration_deadline,
+                         datetime.datetime(2027, 1, 31, 18, 59, tzinfo=datetime.timezone.utc))
+        self.assertTrue(res.json()["registration_deadline"].startswith("2027-01-31T23:59"))

@@ -35,14 +35,20 @@ function AdminFeeVerifications() {
     { key: "semester",       label: "Semester" },
     { key: "challan_number", label: "Challan No." },
     { key: "amount",         label: "Amount" },
+    { key: "due",            label: "Due" },
     { key: "status",         label: "Status" },
     { key: "action",         label: "Action" },
   ];
 
   const rows = fees.map((f) => ({
     ...f,
-    status: <Pill label={f.is_verified ? "Verified" : "Pending"} variant={f.is_verified ? "success" : "warning"} />,
-    action: f.is_verified ? (
+    due: f.awaiting_payment
+      ? (f.payment_due_at ? new Date(f.payment_due_at).toLocaleDateString() : "No deadline")
+      : "—",
+    status: f.awaiting_payment
+      ? <Pill label="Awaiting payment" variant="neutral" />
+      : <Pill label={f.is_verified ? "Verified" : "Pending"} variant={f.is_verified ? "success" : "warning"} />,
+    action: f.is_verified || f.awaiting_payment ? (
       <span style={{ color: colors.textMuted, fontSize: "13px" }}>—</span>
     ) : (
       <button
@@ -57,7 +63,7 @@ function AdminFeeVerifications() {
 
   return (
     <PageShell role="staff" title="Admin — Fee Verifications">
-      <PageTitle sub="Students who have paid their transport fee and are awaiting verification.">Fee Verifications</PageTitle>
+      <PageTitle sub="Unpaid challans (awaiting payment) first, then students who have paid and their verification status.">Fee Verifications</PageTitle>
       <Table columns={columns} rows={rows} />
     </PageShell>
   );
