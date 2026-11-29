@@ -420,3 +420,26 @@ class DeadlineTimeZoneTests(SemesterAdminFixture):
         self.assertEqual(self.spring.registration_deadline,
                          datetime.datetime(2027, 1, 31, 18, 59, tzinfo=datetime.timezone.utc))
         self.assertTrue(res.json()["registration_deadline"].startswith("2027-01-31T23:59"))
+
+
+class DeactivatedSemesterTests(SemesterAdminFixture):
+    """A semester switched off before its end date is over for payments and fee lists."""
+
+    def setUp(self):
+        super().setUp()
+        self.p = self.student("OLD")
+        self.tr = TransportRegistration.objects.create(
+            student=self.p, semester=self.spring, route=self.route, stop=self.stop, status="Seat Held")
+        Challan.objects.create(registration=self.tr, student=self.p, amount=50000, status="unpaid")
+        self.spring.is_active = False  # deactivated, end date still ahead
+        self.spring.save()
+
+    def test_its_challans_cannot_be_paid(self):
+        self.client.force_authenticate(self.p.user)
+        res = self.client.post(f"/api/transport-registrations/{self.tr.id}/challan/pay/")
+        self.assertEqual(res.status_code, 400, res.content)
+        self.assertEqual(Challan.objects.get(registration=self.tr).status, "unpaid")
+
+    def test_its_challans_are_not_awaiting_payment(self):
+        rows = self.client.get("/api/fee-verifications/list/").json()
+        self.assertFalse([r for r in rows if r.get("awaiting_payment")])

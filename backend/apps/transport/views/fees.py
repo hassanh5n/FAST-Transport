@@ -114,7 +114,7 @@ from ..seatallocation import (
 )
 from ..crime_risk import _setting_bbox
 from ..rbac import get_effective_permissions, is_super_admin, staff_with_module
-from ..transport_status import CLOSED_STATUSES
+from ..transport_status import CLOSED_STATUSES, current_semester_q
 
 class FeeVerificationViewSet(viewsets.ModelViewSet):
     queryset = FeeVerification.objects.all()
@@ -188,10 +188,17 @@ def _mark_seat_confirmed(profile, semester):
 
 
 def _semester_ended_response(registration):
-    """A 400 when the registration's semester is over, else None: nothing is left to pay for."""
-    if registration.status == "Ended" or registration.semester.has_ended:
+    """A 400 when the registration's semester is over or switched off, else None:
+    nothing is left to pay for."""
+    semester = registration.semester
+    if registration.status == "Ended" or semester.has_ended:
         return Response(
-            {"detail": f"{registration.semester.name} has ended, so this challan can no longer be paid."},
+            {"detail": f"{semester.name} has ended, so this challan can no longer be paid."},
+            status=400,
+        )
+    if not semester.is_active:
+        return Response(
+            {"detail": f"{semester.name} is no longer the active semester, so this challan can no longer be paid."},
             status=400,
         )
     return None
@@ -348,6 +355,7 @@ def list_fee_verifications(request):
     # chases. No FeeVerification exists until they pay, so they are added here.
     unpaid = (
         Challan.objects.filter(status="unpaid")
+        .filter(current_semester_q("registration__semester__"))
         .exclude(registration__status__in=CLOSED_STATUSES)
         .select_related("student__user", "registration__semester")
         .order_by("payment_due_at", "id")
