@@ -30,11 +30,11 @@ const isPaid = (r) => r.payment === "Paid" || r.payment === "Verified";
 
 function semesterState(s) {
   if (!s) return null;
-  if (s.running) {
-    const started = new Date(`${s.start_date}T00:00:00`) <= new Date();
-    return started ? { label: "Running", variant: "success" } : { label: "Active, not started", variant: "info" };
-  }
   if (s.has_ended) return { label: "Ended", variant: "neutral" };
+  if (s.is_active) {
+    return s.has_started ? { label: "Running", variant: "success" } : { label: "Active, not started", variant: "info" };
+  }
+  if (s.running) return { label: "Inactive", variant: "neutral" };
   return { label: "Not started", variant: "info" };
 }
 
@@ -46,11 +46,12 @@ function SemesterHistory() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [exporting, setExporting] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [deleting, setDeleting] = useState(null);
   const [seating, setSeating] = useState(null);
   const [notice, setNotice] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
   const canSeat = can("seats", "manage");
+  const canDelete = can("semesters", "manage");
 
   const selectedId = params.get("semester") || "";
 
@@ -128,12 +129,12 @@ function SemesterHistory() {
     if (!q) return data.routes;
     const hit = (st) => [st.name, st.roll_number, st.email, st.stop].some((v) => String(v || "").toLowerCase().includes(q));
     return data.routes
-      .map((r) => ({
+      .map((r) => r.route.toLowerCase().includes(q) ? r : ({
         ...r,
         buses: r.buses
-          .map((b) => (`${b.bus} ${b.driver}`.toLowerCase().includes(q) || r.route.toLowerCase().includes(q)
+          .map((b) => (`${b.bus} ${b.driver}`.toLowerCase().includes(q)
             ? b : { ...b, students: b.students.filter(hit) }))
-          .filter((b) => b.students.length || `${b.bus} ${b.driver}`.toLowerCase().includes(q) || r.route.toLowerCase().includes(q)),
+          .filter((b) => b.students.length || `${b.bus} ${b.driver}`.toLowerCase().includes(q)),
         unseated: r.unseated.filter(hit),
       }))
       .filter((r) => r.buses.length || r.unseated.length);
@@ -177,9 +178,11 @@ function SemesterHistory() {
         <button type="button" style={btn.ghost} onClick={doExport} disabled={!data || exporting}>
           {exporting ? "Exporting…" : "Export to Excel"}
         </button>
-        <button type="button" style={btn.danger} onClick={() => setDeleting(true)} disabled={!selected}>
-          Delete semester
-        </button>
+        {canDelete && (
+          <button type="button" style={btn.danger} onClick={() => setDeleting(selected)} disabled={!selected}>
+            Delete semester
+          </button>
+        )}
       </div>
 
       {error && <Banner variant="danger">{error}</Banner>}
@@ -205,9 +208,9 @@ function SemesterHistory() {
 
           {sum.paid_without_seat > 0 && (
             <Banner variant="warning">
-              {sum.paid_without_seat} student{sum.paid_without_seat === 1 ? " has" : "s have"} paid but {sum.paid_without_seat === 1 ? "has" : "have"} no seat
-              (registered before seats were given at registration).
-              {canSeat && data.semester.running ? " Use Give seat under each route's “Without a seat” list." : ""}
+              {sum.paid_without_seat} student{sum.paid_without_seat === 1 ? " has" : "s have"} paid but {sum.paid_without_seat === 1 ? "has" : "have"} no seat.
+              {canSeat && data.routes.some((route) => route.unseated.some((row) => row.seat_action === "seat"))
+                ? " Use Give seat where available in the “Without a seat” lists." : ""}
             </Banner>
           )}
 
@@ -238,7 +241,7 @@ function SemesterHistory() {
                 ))}
                 {r.unseated.length > 0 && (
                   <div style={st.bus}>
-                    <div style={st.busHeader}><strong>Without a seat</strong><span style={st.muted}>registered on this route but not on any of its buses</span></div>
+                    <div style={st.busHeader}><strong>Without a seat</strong></div>
                     <Table
                       columns={unseatedColumns}
                       rows={[...r.unseated].sort((a, b) => Number(isPaid(b) && !!b.seat_action) - Number(isPaid(a) && !!a.seat_action))}
@@ -251,12 +254,12 @@ function SemesterHistory() {
         </>
       )}
 
-      {deleting && selected && (
+      {deleting && canDelete && (
         <DeleteSemesterDialog
-          semester={selected}
-          onClose={() => setDeleting(false)}
+          semester={deleting}
+          onClose={() => setDeleting(null)}
           onDeleted={() => {
-            setDeleting(false);
+            setDeleting(null);
             setData(null);
             loadSemesters(true);
           }}

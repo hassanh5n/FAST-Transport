@@ -982,6 +982,8 @@ def preview(plan, bus_routes=None):
 
 def activate(plan, user=None, bus_routes=None):
     """Make `plan` the live plan. Returns the same report as preview()."""
+    from .semester_admin import complete_active_bus_setups
+
     with transaction.atomic():
         locked = list(RoutePlan.objects.select_for_update().filter(Q(pk=plan.pk) | Q(is_active=True)))
         plan = next((item for item in locked if item.pk == plan.pk), None)
@@ -990,6 +992,7 @@ def activate(plan, user=None, bus_routes=None):
         if plan.is_active:
             raise PlanError("This plan is already active.")
         report, notes = _switch_over(plan, bus_routes)
+        transaction.on_commit(complete_active_bus_setups)
         audit.write_log(
             action="update", module="routes", model_name="Route Plan",
             object_id=plan.pk, object_repr=plan.name, actor=user,

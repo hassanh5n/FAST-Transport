@@ -6,11 +6,14 @@ from django.test import TestCase
 from django.utils import timezone
 from openpyxl import load_workbook
 from rest_framework.test import APIClient
+from rest_framework.exceptions import ValidationError
 
 from apps.transport.models import (
     AdminActivityLog, Bus, Challan, Complaint, Driver, FeeVerification, Route, RouteAssignment,
     SeatAllocation, Semester, SemesterRegistration, Stop, StudentProfile, TransportRegistration, Waitlist,
 )
+from apps.transport.semester_admin import SemesterAdminError, copy_assignments, delete_semester
+from apps.transport.serializers.core import SemesterSerializer
 
 
 def _day(offset):
@@ -58,6 +61,30 @@ class SemesterAdminFixture(TestCase):
 
 
 class CopySetupTests(SemesterAdminFixture):
+    def test_copy_source_must_start_before_target(self):
+        summer = Semester.objects.create(name="Summer", start_date=_day(130), end_date=_day(180))
+        RouteAssignment.objects.create(
+            route=self.route, bus=self.bus1, driver=self.d1, semester=summer, is_active=False,
+        )
+        url = f"/api/semesters/{self.spring.id}/"
+        self.assertEqual(self.client.get(f"{url}setup/").json()["previous"]["id"], self.fall.id)
+        self.assertEqual(self.client.get(f"{url}copy-plan/?source={summer.id}").status_code, 400)
+
+    def test_bad_or_stale_copy_selection_never_copies_a_partial_batch(self):
+        url = f"/api/semesters/{self.spring.id}/"
+        self.assertEqual(self.client.get(f"{url}copy-plan/?source=invalid").status_code, 400)
+        for ids in ([self.a1.id, "invalid"], [self.a1.id, self.a2.id + 100], str(self.a1.id)):
+            with self.subTest(ids=ids):
+                response = self.client.post(f"{url}copy-assignments/", {"source_ids": ids}, format="json")
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertFalse(RouteAssignment.objects.filter(semester=self.spring).exists())
+
+    def test_copy_checks_target_state_again_before_writing(self):
+        Semester.objects.filter(pk=self.spring.pk).update(is_active=False)
+        with self.assertRaisesRegex(SemesterAdminError, "Activate"):
+            copy_assignments(self.fall, self.spring, [self.a1.id])
+        self.assertFalse(RouteAssignment.objects.filter(semester=self.spring).exists())
+
     def test_setup_button_is_only_available_after_deferral_and_until_full_copy(self):
         url = f"/api/semesters/{self.spring.id}/"
         self.assertFalse(self.client.get(url).json()["show_bus_setup"])
@@ -85,6 +112,17 @@ class CopySetupTests(SemesterAdminFixture):
         self.assertFalse(self.client.get(url).json()["show_bus_setup"])
         RouteAssignment.objects.filter(semester=self.spring).delete()
         self.client.post(f"{url}defer-setup/")
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+
+    def test_unpublishing_last_uncovered_route_completes_setup(self):
+        url = f"/api/semesters/{self.spring.id}/"
+        self.client.post(f"{url}defer-setup/")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(f"{url}copy-assignments/", {"source_ids": [self.a1.id]}, format="json")
+        self.assertTrue(self.client.get(url).json()["show_bus_setup"])
+        with self.captureOnCommitCallbacks(execute=True):
+            self.route2.status = "draft"
+            self.route2.save(update_fields=["status"])
         self.assertFalse(self.client.get(url).json()["show_bus_setup"])
 
     def test_ended_semester_cannot_defer_setup(self):
@@ -168,6 +206,60 @@ class CopySetupTests(SemesterAdminFixture):
 
 
 class SemesterRulesTests(SemesterAdminFixture):
+    def test_activation_rechecks_after_a_different_semester_becomes_active(self):
+        self.spring.is_active = False
+        self.spring.save(update_fields=["is_active"])
+        other = Semester.objects.create(name="Next", start_date=_day(2), end_date=_day(80))
+        first, second = [
+            SemesterSerializer(semester, data={"is_active": True}, partial=True)
+            for semester in (self.spring, other)
+        ]
+        self.assertTrue(first.is_valid(), first.errors)
+        self.assertTrue(second.is_valid(), second.errors)
+        first.save()
+        with self.assertRaises(ValidationError):
+            second.save()
+        self.assertEqual(list(Semester.objects.filter(is_active=True)), [self.spring])
+
+    def test_unchanged_legacy_dates_allow_renaming(self):
+        semester = Semester.objects.create(name="Legacy", start_date=_day(-20), end_date=_day(-20))
+        response = self.client.patch(f"/api/semesters/{semester.id}/", {
+            "name": "Renamed", "start_date": str(semester.start_date), "end_date": str(semester.end_date),
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["name"], "Renamed")
+
+    def test_students_can_read_semesters_but_cannot_create_them(self):
+        self.client.force_authenticate(self.student("23K-9999").user)
+        self.assertEqual(self.client.get("/api/semesters/").status_code, 200)
+        self.assertEqual(self.client.post("/api/semesters/", {"name": "Invalid"}, format="json").status_code, 403)
+
+    def test_registration_requires_active_semester_and_open_deadline(self):
+        url = f"/api/semesters/{self.spring.id}/"
+        self.client.post(f"{url}copy-assignments/", {}, format="json")
+        self.spring.registration_deadline = timezone.now() - datetime.timedelta(minutes=1)
+        self.spring.save(update_fields=["registration_deadline"])
+        self.assertEqual(self.client.patch(url, {"registration_open": True}, format="json").status_code, 400)
+        self.spring.is_active = False
+        self.spring.save(update_fields=["is_active"])
+        Route.objects.update(status="draft")
+        self.assertEqual(self.client.patch(url, {"registration_open": True}, format="json").status_code, 400)
+
+    def test_semester_api_rejects_invalid_date_range(self):
+        response = self.client.patch(f"/api/semesters/{self.spring.id}/", {
+            "end_date": str(_day(-1)),
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+
+    def test_semester_api_rejects_negative_fees(self):
+        response = self.client.patch(f"/api/semesters/{self.spring.id}/", {
+            "transport_fee": -1,
+            "faculty_transport_fee": -1,
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("transport_fee", response.json())
+        self.assertIn("faculty_transport_fee", response.json())
+
     def test_registration_cannot_open_while_a_route_has_no_bus(self):
         res = self.client.patch(f"/api/semesters/{self.spring.id}/", {"registration_open": True}, format="json")
         self.assertEqual(res.status_code, 400)
@@ -200,6 +292,8 @@ class SemesterRulesTests(SemesterAdminFixture):
         self.fall.save()
         res = self.client.patch(f"/api/semesters/{self.spring.id}/", {"is_active": True}, format="json")
         self.assertEqual(res.status_code, 200, res.content)
+        self.fall.refresh_from_db()
+        self.assertFalse(self.fall.is_active)
 
 
 class HistoryExportTests(SemesterAdminFixture):
@@ -233,6 +327,39 @@ class HistoryExportTests(SemesterAdminFixture):
             self.ride(self.student(f"23K-1{i:03d}"), self.fall, self.a2, i + 1)
         with self.assertNumQueries(8):
             self.client.get(f"/api/semesters/{self.fall.id}/history/")
+
+    def test_history_uses_verified_fees_without_double_counting_paid_challans(self):
+        FeeVerification.objects.create(student=self.p2, semester=self.fall, amount=45000)
+        FeeVerification.objects.create(student=self.p3, semester=self.fall, amount=40000, is_verified=True)
+        FeeVerification.objects.create(student=self.p3, semester=self.fall, amount=41000)
+        body = self.client.get(f"/api/semesters/{self.fall.id}/history/").json()
+        self.assertEqual(body["summary"]["paid"], 2)
+        self.assertEqual(body["summary"]["collected"], 90000)
+        r1 = next(r for r in body["routes"] if r["route"] == "R-1")
+        self.assertEqual(r1["buses"][0]["students"][1]["payment"], "Unpaid")
+        self.assertEqual(r1["unseated"][0]["payment"], "Verified")
+        self.assertEqual(r1["unseated"][0]["amount"], "40000")
+
+    def test_export_preserves_formula_like_names_as_text(self):
+        self.p1.user.first_name = "=1+1"
+        self.p1.user.last_name = ""
+        self.p1.user.save(update_fields=["first_name", "last_name"])
+        response = self.client.get(f"/api/semesters/{self.fall.id}/export/")
+        workbook = load_workbook(BytesIO(response.content))
+        cell = workbook["All students"]["D2"]
+        self.assertEqual((cell.value, cell.data_type), ("=1+1", "s"))
+        amount = workbook["All students"]["L2"]
+        self.assertEqual((amount.value, amount.data_type), (50000, "n"))
+
+    def test_history_includes_transport_only_registration_without_a_route(self):
+        profile = self.student("23K-0004")
+        TransportRegistration.objects.create(student=profile, semester=self.fall, stop=self.stop)
+        body = self.client.get(f"/api/semesters/{self.fall.id}/history/").json()
+        self.assertEqual(body["summary"]["registrations"], 4)
+        self.assertEqual(body["summary"]["routes"], 2)
+        route = next(r for r in body["routes"] if r["route_id"] is None)
+        self.assertEqual(route["unseated"][0]["roll_number"], "23K-0004")
+        self.assertIsNone(route["unseated"][0]["seat_action"])
 
     def test_export_is_a_workbook_with_a_sheet_per_bus(self):
         res = self.client.get(f"/api/semesters/{self.fall.id}/export/")
@@ -277,6 +404,13 @@ class DeleteTests(SemesterAdminFixture):
     def test_unstarted_inactive_semester_can_be_deleted(self):
         draft = Semester.objects.create(name="Typo", start_date=_day(30), end_date=_day(90))
         self.assertEqual(self.client.delete(f"/api/semesters/{draft.id}/?confirm=Typo").status_code, 204)
+
+    def test_delete_rechecks_whether_a_semester_was_activated(self):
+        draft = Semester.objects.create(name="Draft", start_date=_day(30), end_date=_day(90))
+        Semester.objects.filter(pk=draft.pk).update(is_active=True)
+        with self.assertRaisesRegex(SemesterAdminError, "active semester"):
+            delete_semester(draft, "Draft")
+        self.assertTrue(Semester.objects.filter(pk=draft.pk).exists())
 
     def test_delete_needs_the_name_typed_back(self):
         res = self.client.delete(f"/api/semesters/{self.fall.id}/")
@@ -364,6 +498,21 @@ class SeatStudentTests(SemesterAdminFixture):
         sr.refresh_from_db()
         self.assertEqual((tr.status, sr.status), ("Approved", "Confirmed"))
 
+    def test_duplicate_registration_cannot_count_twice_or_receive_a_second_seat(self):
+        original, _ = self.legacy("DUPLICATE", "Approved", paid=True)
+        duplicate = SemesterRegistration.objects.create(
+            student=original.student, semester=self.fall, route=self.route, stop=self.stop,
+        )
+        body, _ = self.unseated_rows()
+        self.assertEqual(body["summary"]["paid"], 1)
+        self.assertEqual(body["summary"]["paid_without_seat"], 1)
+        self.assertEqual(self.seat(original).status_code, 200)
+        self.assertEqual(self.seat(duplicate).status_code, 400)
+        self.assertEqual(SeatAllocation.objects.filter(registration__student=original.student).count(), 1)
+        body, unseated = self.unseated_rows()
+        self.assertEqual(body["summary"]["paid_without_seat"], 0)
+        self.assertIsNone(unseated["DUPLICATE"]["seat_action"])
+
     def test_paid_student_is_not_waitlisted_when_the_bus_is_full(self):
         for roll in ("F1", "F2"):
             self.ride(self.student(roll), self.fall, self.a1, seat=int(roll[1]))
@@ -398,6 +547,15 @@ class SeatStudentTests(SemesterAdminFixture):
         self.assertEqual(self.seat(sr).status_code, 400)
         seated, _ = self.ride(self.student("SEATED"), self.fall, self.a1, seat=1)
         self.assertEqual(self.seat(seated).status_code, 400)
+
+    def test_draft_route_cannot_offer_or_repair_a_seat(self):
+        sr, _ = self.legacy("24K-0099", "Pending", paid=False)
+        self.route.status = "draft"
+        self.route.save(update_fields=["status"])
+        _, unseated = self.unseated_rows()
+        self.assertIsNone(unseated["24K-0099"]["seat_action"])
+        self.assertEqual(self.seat(sr).status_code, 400)
+        self.assertFalse(SeatAllocation.objects.filter(registration=sr).exists())
 
     def test_ended_semester_is_read_only(self):
         sr, _ = self.legacy("PAID", "Approved", paid=True)

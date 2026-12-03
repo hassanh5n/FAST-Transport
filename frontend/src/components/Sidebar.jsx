@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { clearQueryCache } from "../services/queryClient";
 import { Link, NavLink, useNavigate } from "react-router-dom";
-import { can, homePath, isSuperAdmin, roleLabel, passengerLabel } from "../utils/permissions";
+import { can, homePath, isSuperAdmin, roleLabel, passengerLabel, SEMESTER_HISTORY_MODULES } from "../utils/permissions";
 import { canOpenPassengerPage } from "../utils/transportStatus";
 import { colors, fonts } from "../theme";
 import { BrandMark, BrandWordmark } from "./Brand";
@@ -73,7 +73,7 @@ const adminGroups = [
     label: "Operations",
     links: [
       { to: "/admin/semesters",               label: "Semesters",           icon: "semester",   module: "semesters" },
-      { to: "/admin/semester-history",        label: "Semester History",    icon: "log",        module: "semesters" },
+      { to: "/admin/semester-history",        label: "Semester History",    icon: "log",        module: SEMESTER_HISTORY_MODULES },
       { to: "/admin/student-bus-assignments", label: "Bus Assignments",     icon: "seat",       module: "seats" },
       { to: "/admin/waitlist",                label: "Waiting List",        icon: "waitlist",   module: "seats" },
       { to: "/admin/feeverifications",        label: "Fee Verifications",   icon: "fee",        module: "fees" },

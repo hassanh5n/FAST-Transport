@@ -4,6 +4,7 @@
 // the admin can't use.
 
 const RANK = { none: 0, view: 1, manage: 2 };
+export const SEMESTER_HISTORY_MODULES = ["semesters", "students", "export"];
 
 // Save the /api/user/ response after login (or a refresh).
 // Where a signed-in user belongs, based on what login stored.

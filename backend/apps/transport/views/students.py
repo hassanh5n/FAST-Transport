@@ -136,17 +136,23 @@ class StudentProfileViewSet(viewsets.ModelViewSet):
         return profiles.filter(user=user)
 
 
+class SemesterCopyInput(serializers.Serializer):
+    source = serializers.IntegerField(min_value=1, required=False)
+    source_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), required=False, allow_empty=False,
+    )
+
+
 class SemesterViewSet(viewsets.ModelViewSet):
     queryset = Semester.objects.order_by("id")
     serializer_class = SemesterSerializer
-    permission_classes = [IsStudentCreateOnly] # Students create, Admin full acccess
+    permission_classes = [IsAdminOrReadOnly]
 
-    def _source(self, request, target):
-        raw = request.query_params.get("source") or request.data.get("source")
-        if raw:
-            source = Semester.objects.filter(pk=raw).first()
+    def _source(self, target, source_id=None):
+        if source_id is not None:
+            source = Semester.objects.filter(pk=source_id, start_date__lt=target.start_date).first()
             if source is None:
-                raise ValidationError({"source": "Semester not found."})
+                raise ValidationError({"source": "Choose an earlier semester to copy from."})
             return source
         return semester_admin.previous_semester(target)
 
@@ -176,7 +182,9 @@ class SemesterViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="copy-plan", permission_classes=[IsAdmin])
     def copy_plan(self, request, pk=None):
         target = self.get_object()
-        source = self._source(request, target)
+        inputs = SemesterCopyInput(data=request.query_params)
+        inputs.is_valid(raise_exception=True)
+        source = self._source(target, inputs.validated_data.get("source"))
         if source is None:
             return Response({"detail": "There is no earlier semester with buses to copy."}, status=400)
         return Response(semester_admin.copy_plan(source, target))
@@ -185,11 +193,17 @@ class SemesterViewSet(viewsets.ModelViewSet):
     def copy_assignments(self, request, pk=None):
         """Body: {source: id, source_ids: [assignment ids]}; source_ids omitted copies every valid row."""
         target = self.get_object()
-        source = self._source(request, target)
+        data = request.data
+        if "source" in request.query_params and isinstance(data, dict):
+            data = data.copy()
+            data["source"] = request.query_params["source"]
+        inputs = SemesterCopyInput(data=data)
+        inputs.is_valid(raise_exception=True)
+        source = self._source(target, inputs.validated_data.get("source"))
         if source is None:
             return Response({"detail": "There is no earlier semester with buses to copy."}, status=400)
         try:
-            created = semester_admin.copy_assignments(source, target, request.data.get("source_ids"))
+            created = semester_admin.copy_assignments(source, target, inputs.validated_data.get("source_ids"))
         except semester_admin.SemesterAdminError as exc:
             return Response({"detail": str(exc)}, status=400)
         return Response({

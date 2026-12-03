@@ -7,6 +7,7 @@ import { inputStyle, selectStyle } from "../../styles/formStyles";
 import { colors, btn } from "../../theme";
 import { getSemesters, createSemester, updateSemester } from "../../services/transportService";
 import { SemesterSetupDialog, DeleteSemesterDialog } from "../../components/SemesterDialogs";
+import { can } from "../../utils/permissions";
 
 const actionBtn = { ...btn.ghost, padding: "7px 12px", fontSize: "12px" };
 const pillBtn = { background: "none", border: "none", padding: 0, cursor: "pointer" };
@@ -18,20 +19,20 @@ const apiError = (err) => {
   return Object.values(data).flat().join(" ");
 };
 
-// Past its end date (end_date after start_date; an untouched end date never ends).
-const hasEnded = (s) => s.end_date > s.start_date && new Date(`${s.end_date}T23:59:59`) < new Date();
-
-function validateSemesterForm({ year, term, start_date, end_date, registration_deadline, transport_fee, faculty_transport_fee }) {
+function validateSemesterForm(form, original) {
+  const { year, term, start_date, end_date, registration_deadline, transport_fee, faculty_transport_fee } = form;
   if (!year || !term || !start_date || !end_date) return "Enter the year, term, start date and end date.";
   if (!Number.isInteger(Number(year)) || Number(year) < 1) return "Enter a positive whole year.";
-  if (end_date <= start_date) return "The end date must be after the start date.";
-  if (registration_deadline && registration_deadline.slice(0, 10) > end_date) {
+  const datesChanged = start_date !== original?.start_date || end_date !== original?.end_date;
+  const deadlineChanged = registration_deadline !== original?.registration_deadline;
+  if (datesChanged && end_date <= start_date) return "The end date must be after the start date.";
+  if ((datesChanged || deadlineChanged) && registration_deadline && registration_deadline.slice(0, 10) > end_date) {
     return "The registration deadline must be on or before the semester end date.";
   }
   const invalidFee = [transport_fee, faculty_transport_fee].some(
-    (fee) => fee !== "" && (!Number.isFinite(Number(fee)) || Number(fee) < 0),
+    (fee) => fee !== "" && (!Number.isInteger(Number(fee)) || Number(fee) < 0),
   );
-  return invalidFee ? "Transport fees must be zero or greater." : "";
+  return invalidFee ? "Transport fees must be nonnegative whole rupee amounts." : "";
 }
 
 // ── Toggle switch ─────────────────────────────────────────────────────────────
@@ -61,6 +62,7 @@ function Toggle({ name, checked, onChange, label }) {
 function SemestersPage() {
   const [semesters, setSemesters] = useState([]);
   const navigate = useNavigate();
+  const canManage = can("semesters", "manage");
   const [form, setForm] = useState({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
   const [setupFor, setSetupFor] = useState(null);
   const [formError, setFormError] = useState("");
@@ -119,7 +121,12 @@ function SemestersPage() {
 
   const handleEditSubmit = async (e) => {
     e.preventDefault();
-    const error = validateSemesterForm(editForm);
+    const original = {
+      start_date: editingSemester.start_date,
+      end_date: editingSemester.end_date,
+      registration_deadline: editingSemester.registration_deadline?.slice(0, 16) || "",
+    };
+    const error = validateSemesterForm(editForm, original);
     setEditError(error);
     if (error) return;
     setSavingEdit(true);
@@ -127,9 +134,10 @@ function SemestersPage() {
       await updateSemester(editingSemester.id, {
         year: Number(editForm.year),
         term: editForm.term,
-        start_date: editForm.start_date,
-        end_date: editForm.end_date,
-        registration_deadline: editForm.registration_deadline || null,
+        start_date: editForm.start_date === original.start_date ? undefined : editForm.start_date,
+        end_date: editForm.end_date === original.end_date ? undefined : editForm.end_date,
+        registration_deadline: editForm.registration_deadline === original.registration_deadline
+          ? undefined : editForm.registration_deadline || null,
         transport_fee: editForm.transport_fee === "" ? undefined : editForm.transport_fee,
         faculty_transport_fee: editForm.faculty_transport_fee === "" ? undefined : editForm.faculty_transport_fee,
         name: `${editForm.term} ${editForm.year}`,
@@ -162,7 +170,7 @@ function SemestersPage() {
       const res = await createSemester(payload);
       setForm({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
       fetchSemesters();
-      if (!hasEnded(res.data)) setSetupFor(res.data);
+      if (!res.data.has_ended) setSetupFor(res.data);
     } catch (err) {
       setFormError(apiError(err));
     } finally {
@@ -196,31 +204,33 @@ function SemestersPage() {
     },
     {
       key: "is_active", label: "Active",
-      render: (row) => (
+      render: (row) => canManage ? (
         <button type="button" style={pillBtn} title={row.is_active ? "Deactivate" : "Activate"}
           onClick={() => handleToggle(row.id, "is_active", row.is_active)}>
           <Pill label={row.is_active ? "Active" : "Inactive"} variant={row.is_active ? "success" : "neutral"} />
         </button>
-      ),
+      ) : <Pill label={row.is_active ? "Active" : "Inactive"} variant={row.is_active ? "success" : "neutral"} />,
     },
     {
       key: "registration_open", label: "Registration",
-      render: (row) => (
-        <button type="button" style={pillBtn} title={row.registration_open ? "Close registration" : "Open registration"}
-          onClick={() => handleToggle(row.id, "registration_open", row.registration_open)}>
-          <Pill label={row.registration_open ? "Open" : "Closed"} variant={row.registration_open ? "info" : "neutral"} />
-        </button>
-      ),
+      render: (row) => {
+        const open = row.accepts_registrations ?? row.registration_open;
+        const pill = <Pill label={open ? "Open" : "Closed"} variant={open ? "info" : "neutral"} />;
+        return canManage ? (
+          <button type="button" style={pillBtn} title={row.registration_open ? "Close registration" : "Open registration"}
+            onClick={() => handleToggle(row.id, "registration_open", row.registration_open)}>{pill}</button>
+        ) : pill;
+      },
     },
     {
       key: "actions",
       label: "Actions",
       render: (row) => (
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <button onClick={() => handleEditOpen(row)} style={actionBtn}>Edit</button>
-          {row.show_bus_setup && !hasEnded(row) && <button onClick={() => setSetupFor(row)} style={actionBtn}>Set up buses</button>}
+          {canManage && <button onClick={() => handleEditOpen(row)} style={actionBtn}>Edit</button>}
+          {canManage && row.show_bus_setup && <button onClick={() => setSetupFor(row)} style={actionBtn}>Set up buses</button>}
           <button onClick={() => navigate(`/admin/semester-history?semester=${row.id}`)} style={actionBtn}>History</button>
-          <button onClick={() => handleDelete(row)} style={{ ...btn.danger, padding: "7px 12px", fontSize: "12px" }}>Delete</button>
+          {canManage && <button onClick={() => handleDelete(row)} style={{ ...btn.danger, padding: "7px 12px", fontSize: "12px" }}>Delete</button>}
         </div>
       ),
     },
@@ -286,7 +296,7 @@ function SemestersPage() {
             <input
               name="transport_fee"
               type="number"
-              step="0.01"
+              step="1"
               min="0"
               value={editForm.transport_fee}
               onChange={handleEditChange}
@@ -297,7 +307,7 @@ function SemestersPage() {
             <input
               name="faculty_transport_fee"
               type="number"
-              step="0.01"
+              step="1"
               min="0"
               value={editForm.faculty_transport_fee}
               onChange={handleEditChange}
@@ -318,7 +328,7 @@ function SemestersPage() {
 
       <PageTitle sub="Manage academic semesters and registration windows.">Semesters</PageTitle>
 
-      <FormCard
+      {canManage && <FormCard
         title="Add New Semester"
         sub="Registration starts closed. After adding, you choose whether to reuse last semester's buses and drivers."
         onSubmit={handleSubmit}
@@ -341,7 +351,7 @@ function SemestersPage() {
           <input
             name="transport_fee"
             type="number"
-            step="0.01"
+            step="1"
             min="0"
             placeholder="50000"
             value={form.transport_fee}
@@ -353,7 +363,7 @@ function SemestersPage() {
           <input
             name="faculty_transport_fee"
             type="number"
-            step="0.01"
+            step="1"
             min="0"
             placeholder="9000"
             value={form.faculty_transport_fee}
@@ -377,7 +387,7 @@ function SemestersPage() {
           <input name="end_date" type="date" value={form.end_date} onChange={handleChange} style={inputStyle} />
         </Field>
         <Toggle name="is_active" checked={form.is_active} onChange={handleChange} label="Active" />
-      </FormCard>
+      </FormCard>}
 
       <Table columns={columns} rows={semesters} />
     </PageShell>

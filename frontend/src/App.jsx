@@ -46,7 +46,7 @@ const ActivityLogs = lazy(() => import("./pages/admin/ActivityLogs"));
 const DriverDashboard = lazy(() => import("./pages/driver/DriverDashboard"));
 const DriverTrip = lazy(() => import("./pages/driver/DriverTrip"));
 const DriverPassengers = lazy(() => import("./pages/driver/DriverPassengers"));
-import { can, homePath, isSuperAdmin } from "./utils/permissions";
+import { can, homePath, isSuperAdmin, SEMESTER_HISTORY_MODULES } from "./utils/permissions";
 
 // Redirect /dashboard based on stored role
 function DashboardRedirect() {
@@ -173,7 +173,7 @@ function App() {
         <Route path="/admin/complaints" element={<StaffRoute module="complaints"><AdminComplaintsPage /></StaffRoute>} />
         <Route path="/admin/stops" element={<StaffRoute module="routes"><StopsPage /></StaffRoute>} />
         <Route path="/admin/semesters" element={<StaffRoute module="semesters"><SemestersPage /></StaffRoute>} />
-        <Route path="/admin/semester-history" element={<StaffRoute module="semesters"><SemesterHistoryPage /></StaffRoute>} />
+        <Route path="/admin/semester-history" element={<StaffRoute module={SEMESTER_HISTORY_MODULES}><SemesterHistoryPage /></StaffRoute>} />
         <Route path="/admin/routestop" element={<StaffRoute module="routes"><RouteStopsPage /></StaffRoute>} />
         <Route path="/admin/feeverifications" element={<StaffRoute module="fees"><AdminFeeVerifications /></StaffRoute>} />
         <Route path="/admin/student-bus-assignments" element={<StaffRoute module="seats"><StudentBusAssignmentsPage /></StaffRoute>} />

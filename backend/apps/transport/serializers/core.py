@@ -3,7 +3,8 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from django.contrib.auth.models import User, Group
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import connection, transaction
+from rest_framework.exceptions import NotFound
 from django.utils import timezone
 from ..models import (
     Challan,
@@ -81,6 +82,8 @@ class StudentProfileWithStatusSerializer(StudentProfileSerializer):
 
 class SemesterSerializer(serializers.ModelSerializer):
     show_bus_setup = serializers.BooleanField(read_only=True)
+    accepts_registrations = serializers.BooleanField(read_only=True)
+    has_ended = serializers.BooleanField(read_only=True)
 
     def validate(self, attrs):
         from ..semester_admin import other_running_semester, routes_without_bus
@@ -92,9 +95,25 @@ class SemesterSerializer(serializers.ModelSerializer):
                 return attrs[field]
             return getattr(instance, field) if instance else Semester._meta.get_field(field).get_default()
 
+        start = attrs.get("start_date", instance.start_date if instance else None)
+        end = attrs.get("end_date", instance.end_date if instance else None)
+        deadline = value("registration_deadline")
+        if instance is None and not (start and end):
+            raise serializers.ValidationError("A start date and an end date are required.")
+        dates_changed = instance is None or start != instance.start_date or end != instance.end_date
+        deadline_changed = instance is None or deadline != instance.registration_deadline
+        if dates_changed and start and end and end <= start:
+            raise serializers.ValidationError({"end_date": "The end date must be after the start date."})
+        if (dates_changed or deadline_changed) and deadline and end:
+            if timezone.localdate(deadline) > end:
+                raise serializers.ValidationError({"registration_deadline": "The deadline must be on or before the semester end date."})
+
         # Much of the app reads "the" semester as the one active semester, so a
         # second running one would split students and buses between them.
-        turning_on = value("is_active") and not (instance and instance.is_active)
+        ended = start and end and start < end < timezone.localdate()
+        if attrs.get("is_active") and ended:
+            raise serializers.ValidationError({"is_active": "An ended semester cannot be activated."})
+        turning_on = value("is_active") and not ended and not (instance and instance.is_active and not instance.has_ended)
         if turning_on:
             probe = instance or Semester()
             other = other_running_semester(probe)
@@ -113,6 +132,10 @@ class SemesterSerializer(serializers.ModelSerializer):
                     "Create the semester first, then assign buses to its routes before "
                     "opening registration."
                 )})
+            if not value("is_active") or ended or (deadline and timezone.now() > deadline):
+                raise serializers.ValidationError({"registration_open": (
+                    "Registration can open only for an active, unended semester with a valid deadline."
+                )})
             missing = routes_without_bus(instance)
             if missing:
                 names = ", ".join(r.name for r in missing[:10])
@@ -121,19 +144,65 @@ class SemesterSerializer(serializers.ModelSerializer):
                     f"Assign a bus to every route before opening registration. "
                     f"No bus yet: {names}{more}."
                 )})
+            if not instance.routeassignment_set.filter(
+                is_active=True, route__is_active=True, route__status="published",
+            ).exists():
+                raise serializers.ValidationError({"registration_open": "Publish and assign at least one route first."})
+        if attrs.get("is_active") is False:
+            attrs["registration_open"] = False
         return attrs
 
+    @transaction.atomic
+    def create(self, validated_data):
+        self._lock_semester_writes()
+        validated_data = self.validate(validated_data)
+        if validated_data.get("is_active"):
+            self._close_previous_semesters()
+        return super().create(validated_data)
+
+    @transaction.atomic
     def update(self, instance, validated_data):
+        self._lock_semester_writes()
+        self.instance = instance = Semester.objects.select_for_update().filter(pk=instance.pk).first()
+        if instance is None:
+            raise NotFound("The semester no longer exists.")
+        validated_data = self.validate(validated_data)
+        activating = validated_data.get("is_active", instance.is_active) and (
+            not instance.is_active or (
+                instance.has_ended and validated_data.get("end_date", instance.end_date) >= timezone.localdate()
+            )
+        )
+        if activating:
+            self._close_previous_semesters(exclude_id=instance.pk)
         # An edit must not overwrite a setup decision recorded by another request.
         for field, value in validated_data.items():
             setattr(instance, field, value)
         instance.save(update_fields=validated_data.keys())
         return instance
 
+    @staticmethod
+    def _lock_semester_writes():
+        # One transaction lock covers both activation of existing rows and creation
+        # of a new active semester, including when there are no existing rows to lock.
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [716245, 1])
+
+    def _close_previous_semesters(self, exclude_id=None):
+        from ..semester_lifecycle import close_semester, ended_semesters
+
+        for semester in ended_semesters().filter(is_active=True).exclude(pk=exclude_id).order_by("pk"):
+            close_semester(semester)
+
     class Meta:
         model = Semester
         exclude = ['bus_setup_status']
         read_only_fields = ['created_at']
+        extra_kwargs = {
+            "year": {"min_value": 1},
+            "transport_fee": {"min_value": 0},
+            "faculty_transport_fee": {"min_value": 0},
+        }
 
 # Serializer for creating User + StudentProfile together
 class StudentProfileCreateSerializer(serializers.ModelSerializer):

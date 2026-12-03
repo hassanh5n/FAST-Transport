@@ -39,6 +39,19 @@ def deactivate_on_route_inactive(sender, instance, **kwargs):
         _deactivate_assignments(route=instance)
 
 
+@receiver(post_save, sender=Route)
+@receiver(post_delete, sender=Route)
+def record_bus_setup_after_route_change(sender, **kwargs):
+    if kwargs.get("raw") or kwargs.get("created"):
+        return
+    update_fields = kwargs.get("update_fields")
+    if update_fields is not None and not {"status", "is_active"}.intersection(update_fields):
+        return
+    from .semester_admin import complete_active_bus_setups
+
+    transaction.on_commit(complete_active_bus_setups)
+
+
 @receiver(post_save, sender=Bus)
 def deactivate_on_bus_inactive(sender, instance, **kwargs):
     if not instance.is_active:
