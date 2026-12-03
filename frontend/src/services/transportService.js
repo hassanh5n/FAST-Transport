@@ -86,6 +86,7 @@ export const updateSemester = (id, data) => api.patch(`/api/semesters/${id}/`, d
 export const deleteSemester = (id, confirm) => api.delete(`/api/semesters/${id}/`, { params: { confirm } });
 // New-semester setup: what can be copied from the previous semester, then the copy itself.
 export const getSemesterSetup = (id) => api.get(`/api/semesters/${id}/setup/`, { noCache: true });
+export const deferSemesterSetup = (id) => api.post(`/api/semesters/${id}/defer-setup/`);
 export const getSemesterCopyPlan = (id, sourceId) =>
   api.get(`/api/semesters/${id}/copy-plan/`, { noCache: true, params: sourceId ? { source: sourceId } : undefined });
 export const copySemesterAssignments = (id, sourceId, sourceIds) =>

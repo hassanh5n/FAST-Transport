@@ -80,6 +80,8 @@ class StudentProfileWithStatusSerializer(StudentProfileSerializer):
 
 
 class SemesterSerializer(serializers.ModelSerializer):
+    show_bus_setup = serializers.BooleanField(read_only=True)
+
     def validate(self, attrs):
         from ..semester_admin import other_running_semester, routes_without_bus
 
@@ -121,9 +123,16 @@ class SemesterSerializer(serializers.ModelSerializer):
                 )})
         return attrs
 
+    def update(self, instance, validated_data):
+        # An edit must not overwrite a setup decision recorded by another request.
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save(update_fields=validated_data.keys())
+        return instance
+
     class Meta:
         model = Semester
-        fields = '__all__'
+        exclude = ['bus_setup_status']
         read_only_fields = ['created_at']
 
 # Serializer for creating User + StudentProfile together

@@ -165,6 +165,14 @@ class SemesterViewSet(viewsets.ModelViewSet):
             "routes_without_bus": [{"id": r.id, "name": r.name} for r in semester_admin.routes_without_bus(semester)],
         })
 
+    @action(detail=True, methods=["post"], url_path="defer-setup", permission_classes=[IsAdmin])
+    def defer_setup(self, request, pk=None):
+        try:
+            visible = semester_admin.defer_bus_setup(self.get_object().pk)
+        except semester_admin.SemesterAdminError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        return Response({"show_bus_setup": visible})
+
     @action(detail=True, methods=["get"], url_path="copy-plan", permission_classes=[IsAdmin])
     def copy_plan(self, request, pk=None):
         target = self.get_object()

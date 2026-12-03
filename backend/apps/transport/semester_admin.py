@@ -79,6 +79,34 @@ def routes_without_bus(semester):
     )
 
 
+def _bus_setup_complete(semester):
+    return RouteAssignment.objects.filter(
+        semester=semester, is_active=True, route__is_active=True, route__status="published",
+    ).exists() and not routes_without_bus(semester)
+
+
+def complete_bus_setup(semester_id):
+    status = Semester.BusSetupStatus
+    with transaction.atomic():
+        semester = Semester.objects.select_for_update().exclude(
+            bus_setup_status=status.COMPLETE,
+        ).filter(pk=semester_id).first()
+        if semester and not semester.has_ended and _bus_setup_complete(semester):
+            Semester.objects.filter(pk=semester_id).update(bus_setup_status=status.COMPLETE)
+
+
+def defer_bus_setup(semester_id):
+    status = Semester.BusSetupStatus
+    with transaction.atomic():
+        semester = Semester.objects.select_for_update().get(pk=semester_id)
+        if semester.has_ended:
+            raise SemesterAdminError(f"{semester} has already ended.")
+        if semester.bus_setup_status != status.COMPLETE:
+            semester.bus_setup_status = status.COMPLETE if _bus_setup_complete(semester) else status.DEFERRED
+            Semester.objects.filter(pk=semester_id).update(bus_setup_status=semester.bus_setup_status)
+        return semester.show_bus_setup
+
+
 def previous_semester(semester):
     """The most recent other semester that has assignments to copy."""
     return (

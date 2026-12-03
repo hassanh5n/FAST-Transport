@@ -6,6 +6,7 @@ import { colors, fonts, radius, btn } from "../theme";
 import { inputStyle } from "../styles/formStyles";
 import {
   getSemesterSetup,
+  deferSemesterSetup,
   getSemesterCopyPlan,
   copySemesterAssignments,
   getSemesterDeletePreview,
@@ -93,6 +94,18 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
     }
   };
 
+  const doDefer = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await deferSemesterSetup(semester.id);
+      onClose();
+    } catch (err) {
+      setError(errorText(err, "Could not save your choice. Please try again."));
+      setBusy(false);
+    }
+  };
+
   const inactive = setup && !setup.semester.is_active;
 
   if (result) {
@@ -106,10 +119,13 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
             {missing.length > 0 && (
               <button type="button" style={btn.ghost} onClick={() => navigate("/admin/assignments")}>Open Assignments</button>
             )}
-            <button type="button" style={btn.primary} onClick={onClose}>Done</button>
+            <button type="button" style={btn.primary} disabled={busy} onClick={missing.length ? doDefer : onClose}>
+              {missing.length ? "Later" : "Done"}
+            </button>
           </>
         }
       >
+        {error && <Banner variant="danger">{error}</Banner>}
         <Banner variant="success">
           {result.created} bus assignment{result.created === 1 ? "" : "s"} copied into {semester.name}.
         </Banner>
@@ -196,7 +212,7 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
       title={`Set up ${semester.name}`}
       sub="Stops, routes, buses and drivers carry over to every semester. What each semester needs is which bus and driver run each route."
       onClose={onClose}
-      footer={<button type="button" style={btn.ghost} onClick={onClose}>Later</button>}
+      footer={<button type="button" style={btn.ghost} disabled={busy} onClick={doDefer}>Later</button>}
     >
       {error && <Banner variant="danger">{error}</Banner>}
       {!setup && !error && <Spinner />}

@@ -58,6 +58,40 @@ class SemesterAdminFixture(TestCase):
 
 
 class CopySetupTests(SemesterAdminFixture):
+    def test_setup_button_is_only_available_after_deferral_and_until_full_copy(self):
+        url = f"/api/semesters/{self.spring.id}/"
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+        res = self.client.post(f"{url}defer-setup/")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(self.client.get(url).json()["show_bus_setup"])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(f"{url}copy-assignments/", {"source_ids": [self.a1.id]}, format="json")
+        self.assertTrue(self.client.get(url).json()["show_bus_setup"])
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(f"{url}copy-assignments/", {"source_ids": [self.a2.id]}, format="json")
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+
+    def test_manual_setup_completion_survives_later_assignment_changes(self):
+        url = f"/api/semesters/{self.spring.id}/"
+        self.client.post(f"{url}defer-setup/")
+        for old in (self.a1, self.a2):
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post("/api/route-assignments/", {
+                    "semester_id": self.spring.id, "route_id": old.route_id,
+                    "bus_id": old.bus_id, "driver_id": old.driver_id, "is_active": True,
+                }, format="json")
+            self.assertEqual(res.status_code, 201, res.content)
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+        RouteAssignment.objects.filter(semester=self.spring).delete()
+        self.client.post(f"{url}defer-setup/")
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+
+    def test_ended_semester_cannot_defer_setup(self):
+        url = f"/api/semesters/{self.fall.id}/"
+        self.assertEqual(self.client.post(f"{url}defer-setup/").status_code, 400)
+        self.assertFalse(self.client.get(url).json()["show_bus_setup"])
+
     def test_preview_lists_last_semesters_buses_even_though_they_were_switched_off(self):
         body = self.client.get(f"/api/semesters/{self.spring.id}/copy-plan/").json()
         self.assertEqual(body["source"]["id"], self.fall.id)
@@ -127,6 +161,7 @@ class CopySetupTests(SemesterAdminFixture):
     def test_students_cannot_use_setup_endpoints(self):
         client = APIClient()
         client.force_authenticate(self.student("24K-0001").user)
+        self.assertEqual(client.post(f"/api/semesters/{self.spring.id}/defer-setup/").status_code, 403)
         self.assertEqual(client.get(f"/api/semesters/{self.spring.id}/copy-plan/").status_code, 403)
         self.assertEqual(client.post(f"/api/semesters/{self.spring.id}/copy-assignments/", {}).status_code, 403)
         self.assertEqual(client.get(f"/api/semesters/{self.fall.id}/history/").status_code, 403)

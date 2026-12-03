@@ -57,6 +57,16 @@ def deactivate_on_semester_inactive(sender, instance, **kwargs):
         _deactivate_assignments(semester=instance)
 
 
+@receiver(post_save, sender=RouteAssignment)
+def record_completed_bus_setup(sender, instance, raw, **kwargs):
+    if raw or not instance.is_active:
+        return
+    from .semester_admin import complete_bus_setup
+
+    semester_id = instance.semester_id
+    transaction.on_commit(lambda: complete_bus_setup(semester_id))
+
+
 def _stop_place(latitude, longitude, is_active):
     return (round(float(latitude), 6), round(float(longitude), 6), bool(is_active))
 

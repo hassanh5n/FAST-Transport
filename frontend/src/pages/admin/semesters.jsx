@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import PageShell, { PageTitle } from "../../components/PageShell";
 import Table from "../../components/Table";
-import { ConfirmModal, FormModal, Pill, FormCard, Field } from "../../components/ui";
+import { Banner, ConfirmModal, FormModal, Pill, FormCard, Field } from "../../components/ui";
 import { inputStyle, selectStyle } from "../../styles/formStyles";
 import { colors, btn } from "../../theme";
 import { getSemesters, createSemester, updateSemester } from "../../services/transportService";
@@ -20,6 +20,19 @@ const apiError = (err) => {
 
 // Past its end date (end_date after start_date; an untouched end date never ends).
 const hasEnded = (s) => s.end_date > s.start_date && new Date(`${s.end_date}T23:59:59`) < new Date();
+
+function validateSemesterForm({ year, term, start_date, end_date, registration_deadline, transport_fee, faculty_transport_fee }) {
+  if (!year || !term || !start_date || !end_date) return "Enter the year, term, start date and end date.";
+  if (!Number.isInteger(Number(year)) || Number(year) < 1) return "Enter a positive whole year.";
+  if (end_date <= start_date) return "The end date must be after the start date.";
+  if (registration_deadline && registration_deadline.slice(0, 10) > end_date) {
+    return "The registration deadline must be on or before the semester end date.";
+  }
+  const invalidFee = [transport_fee, faculty_transport_fee].some(
+    (fee) => fee !== "" && (!Number.isFinite(Number(fee)) || Number(fee) < 0),
+  );
+  return invalidFee ? "Transport fees must be zero or greater." : "";
+}
 
 // ── Toggle switch ─────────────────────────────────────────────────────────────
 function Toggle({ name, checked, onChange, label }) {
@@ -50,11 +63,14 @@ function SemestersPage() {
   const navigate = useNavigate();
   const [form, setForm] = useState({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
   const [setupFor, setSetupFor] = useState(null);
+  const [formError, setFormError] = useState("");
+  const [saving, setSaving] = useState(false);
   const [pendingToggle, setPendingToggle] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null);
   const [editingSemester, setEditingSemester] = useState(null);
   const [editForm, setEditForm] = useState({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "", faculty_transport_fee: "" });
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState("");
 
   const fetchSemesters = () =>
     getSemesters().then((res) => setSemesters(res.data)).catch(() => alert("Failed to fetch semesters."));
@@ -80,6 +96,7 @@ function SemestersPage() {
 
   const handleEditOpen = (semester) => {
     setEditingSemester(semester);
+    setEditError("");
     setEditForm({
       year: semester.year ?? "",
       term: semester.term || "",
@@ -97,13 +114,14 @@ function SemestersPage() {
   const handleEditChange = (e) => {
     const { name, value } = e.target;
     setEditForm({ ...editForm, [name]: value });
+    setEditError("");
   };
 
   const handleEditSubmit = async (e) => {
     e.preventDefault();
-    if (!editForm.year || !editForm.term || !editForm.start_date || !editForm.end_date) {
-      alert("All fields are required."); return;
-    }
+    const error = validateSemesterForm(editForm);
+    setEditError(error);
+    if (error) return;
     setSavingEdit(true);
     try {
       await updateSemester(editingSemester.id, {
@@ -119,7 +137,7 @@ function SemestersPage() {
       setEditingSemester(null);
       fetchSemesters();
     } catch (err) {
-      alert(`Failed to update semester: ${JSON.stringify(err.response?.data || err.message)}`);
+      setEditError(apiError(err));
     } finally {
       setSavingEdit(false);
     }
@@ -128,13 +146,15 @@ function SemestersPage() {
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
     setForm({ ...form, [name]: type === "checkbox" ? checked : value });
+    setFormError("");
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!form.year || !form.term || !form.start_date || !form.end_date) {
-      alert("All fields are required."); return;
-    }
+    const error = validateSemesterForm(form);
+    setFormError(error);
+    if (error) return;
+    setSaving(true);
     try {
       const payload = Object.fromEntries(
         Object.entries({ ...form, name: `${form.term} ${form.year}` }).filter(([, v]) => v !== "")
@@ -142,9 +162,11 @@ function SemestersPage() {
       const res = await createSemester(payload);
       setForm({ year: "", term: "", start_date: "", end_date: "", registration_deadline: "", transport_fee: "50000", faculty_transport_fee: "9000", is_active: false });
       fetchSemesters();
-      setSetupFor(res.data); // choose: copy last semester's buses, another plan, or start empty
+      if (!hasEnded(res.data)) setSetupFor(res.data);
     } catch (err) {
-      alert(`Could not add the semester: ${apiError(err)}`);
+      setFormError(apiError(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -196,7 +218,7 @@ function SemestersPage() {
       render: (row) => (
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
           <button onClick={() => handleEditOpen(row)} style={actionBtn}>Edit</button>
-          {!hasEnded(row) && <button onClick={() => setSetupFor(row)} style={actionBtn}>Set up buses</button>}
+          {row.show_bus_setup && !hasEnded(row) && <button onClick={() => setSetupFor(row)} style={actionBtn}>Set up buses</button>}
           <button onClick={() => navigate(`/admin/semester-history?semester=${row.id}`)} style={actionBtn}>History</button>
           <button onClick={() => handleDelete(row)} style={{ ...btn.danger, padding: "7px 12px", fontSize: "12px" }}>Delete</button>
         </div>
@@ -242,6 +264,7 @@ function SemestersPage() {
           onSubmit={handleEditSubmit}
           width="700px"
         >
+          {editError && <div role="alert" style={{ width: "100%" }}><Banner variant="danger">{editError}</Banner></div>}
           <Field label="Year" required flex="0 1 110px">
             <input name="year" type="number" placeholder="2026" value={editForm.year} onChange={handleEditChange} style={inputStyle} />
           </Field>
@@ -263,6 +286,7 @@ function SemestersPage() {
             <input
               name="transport_fee"
               type="number"
+              step="0.01"
               min="0"
               value={editForm.transport_fee}
               onChange={handleEditChange}
@@ -273,6 +297,7 @@ function SemestersPage() {
             <input
               name="faculty_transport_fee"
               type="number"
+              step="0.01"
               min="0"
               value={editForm.faculty_transport_fee}
               onChange={handleEditChange}
@@ -298,7 +323,9 @@ function SemestersPage() {
         sub="Registration starts closed. After adding, you choose whether to reuse last semester's buses and drivers."
         onSubmit={handleSubmit}
         submitLabel="Add Semester"
+        loading={saving}
       >
+        {formError && <div role="alert" style={{ width: "100%" }}><Banner variant="danger">{formError}</Banner></div>}
         <Field label="Year" required flex="0 1 100px">
           <input name="year" type="number" placeholder="2026" value={form.year} onChange={handleChange} style={inputStyle} />
         </Field>
@@ -314,6 +341,7 @@ function SemestersPage() {
           <input
             name="transport_fee"
             type="number"
+            step="0.01"
             min="0"
             placeholder="50000"
             value={form.transport_fee}
@@ -325,6 +353,7 @@ function SemestersPage() {
           <input
             name="faculty_transport_fee"
             type="number"
+            step="0.01"
             min="0"
             placeholder="9000"
             value={form.faculty_transport_fee}

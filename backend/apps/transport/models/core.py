@@ -38,6 +38,11 @@ class StudentProfile(models.Model):
 
 
 class Semester(models.Model):
+    class BusSetupStatus(models.TextChoices):
+        NEW = "new", "New"
+        DEFERRED = "deferred", "Deferred"
+        COMPLETE = "complete", "Complete"
+
     name = models.CharField(max_length=50, default="N/A")
     year = models.IntegerField(default=2026)
     term = models.CharField(max_length=10, default="N/A")
@@ -45,6 +50,7 @@ class Semester(models.Model):
     end_date = models.DateField(default=timezone.now)
     is_active = models.BooleanField(default=False)
     registration_open = models.BooleanField(default=False)
+    bus_setup_status = models.CharField(max_length=8, choices=BusSetupStatus, default=BusSetupStatus.NEW)
     # Admin-set cut-off. New registrations stop at this moment, and it is the
     # normal payment deadline for a held seat. Null means no deadline, in which
     # case registration_open is the only gate.
@@ -75,6 +81,10 @@ class Semester(models.Model):
         default (end_date defaults to the creation day), so it counts as not set and
         the semester never ends by itself. Mirrored in transport_status.current_semester_q."""
         return self.start_date < self.end_date < timezone.localdate()
+
+    @property
+    def show_bus_setup(self):
+        return self.bus_setup_status == self.BusSetupStatus.DEFERRED and not self.has_ended
 
     def __str__(self):
         # Semester names are entered by hand and often already contain the year
