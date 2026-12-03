@@ -95,6 +95,7 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
   };
 
   const doDefer = async () => {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
@@ -113,11 +114,11 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
     return (
       <Dialog
         title="Buses copied"
-        onClose={onClose}
+        onClose={missing.length ? doDefer : onClose}
         footer={
           <>
             {missing.length > 0 && (
-              <button type="button" style={btn.ghost} onClick={() => navigate("/admin/assignments")}>Open Assignments</button>
+              <button type="button" style={btn.ghost} disabled={busy} onClick={() => navigate("/admin/assignments")}>Open Assignments</button>
             )}
             <button type="button" style={btn.primary} disabled={busy} onClick={missing.length ? doDefer : onClose}>
               {missing.length ? "Later" : "Done"}
@@ -148,11 +149,11 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
       <Dialog
         title={plan ? `Copy buses from ${plan.source.name}` : "Copy buses"}
         sub="Each row keeps the same bus and driver on the same route. Untick anything you want to change, then assign it on the Assignments page."
-        onClose={onClose}
+        onClose={doDefer}
         width="860px"
         footer={
           <>
-            <button type="button" style={btn.ghost} onClick={() => setMode(null)}>Back</button>
+            <button type="button" style={btn.ghost} disabled={busy} onClick={() => setMode(null)}>Back</button>
             <button
               type="button"
               style={{ ...btn.primary, opacity: busy || chosen.size === 0 ? 0.6 : 1 }}
@@ -211,7 +212,7 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
     <Dialog
       title={`Set up ${semester.name}`}
       sub="Stops, routes, buses and drivers carry over to every semester. What each semester needs is which bus and driver run each route."
-      onClose={onClose}
+      onClose={doDefer}
       footer={<button type="button" style={btn.ghost} disabled={busy} onClick={doDefer}>Later</button>}
     >
       {error && <Banner variant="danger">{error}</Banner>}
@@ -235,19 +236,20 @@ export function SemesterSetupDialog({ semester, onClose, onDone }) {
               text={setup.previous
                 ? "Same bus and driver on the same routes. You review the list before anything is saved."
                 : "No earlier semester has bus assignments to copy."}
-              disabled={!setup.previous || inactive}
+              disabled={busy || !setup.previous || inactive}
               onClick={openCopy}
               recommended
             />
             <Option
               title="Switch to a different route plan"
               text="Pick or import a plan on Route Plans, activate it, then assign buses on Assignments (it has one-click auto-assign)."
+              disabled={busy}
               onClick={() => navigate("/admin/route-plans")}
             />
             <Option
               title="Start empty"
               text="Assign every route's bus and driver yourself, or use auto-assign, on the Assignments page."
-              disabled={inactive}
+              disabled={busy || inactive}
               onClick={() => navigate("/admin/assignments")}
             />
           </div>
